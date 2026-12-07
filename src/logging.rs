@@ -1,11 +1,15 @@
 //! Logging setup.
 //!
-//! Logs are written to a daily rolling file under `%LOCALAPPDATA%\ntfy-windows\
-//! logs` and mirrored into the shared state so the GUI can display them.
+//! Logs are written directly to a daily rolling file under
+//! `%LOCALAPPDATA%\ntfy-windows\logs` and (in GUI mode) mirrored into the
+//! shared state so the GUI can display them.
+
+use std::fmt::Write as _;
 
 use tracing::field::{Field, Visit};
+use tracing::level_filters::LevelFilter;
 use tracing::{Event, Subscriber};
-use tracing_appender::non_blocking::WorkerGuard;
+use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::prelude::*;
 
@@ -28,14 +32,27 @@ struct MessageVisitor {
 }
 
 impl Visit for MessageVisitor {
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+    fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "message" {
-            self.message = format!("{value:?}");
+            self.message.clear();
+            self.message.push_str(value);
         } else {
             if !self.fields.is_empty() {
                 self.fields.push(' ');
             }
-            self.fields.push_str(&format!("{}={:?}", field.name(), value));
+            let _ = write!(self.fields, "{}={value:?}", field.name());
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message.clear();
+            let _ = write!(self.message, "{value:?}");
+        } else {
+            if !self.fields.is_empty() {
+                self.fields.push(' ');
+            }
+            let _ = write!(self.fields, "{}={value:?}", field.name());
         }
     }
 }
@@ -59,13 +76,14 @@ where
 
 /// Initialise the global tracing subscriber.
 ///
-/// The returned guard must be kept alive for the duration of the program so
-/// that buffered log lines are flushed.
-pub fn init(state: SharedState, level: &str, max_log_files: usize) -> Option<WorkerGuard> {
+/// Writes directly through `RollingFileAppender` (avoiding `non_blocking`'s
+/// default 128k-slot ~4-5 MB ring buffer and extra OS thread), and skips the
+/// in-memory `GuiLayer` when running headless (`--no-gui`).
+pub fn init(state: SharedState, level: &str, max_log_files: usize, enable_gui_buffer: bool) {
     let dir = crate::config::log_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         eprintln!("创建日志目录失败: {e}");
-        return None;
+        return;
     }
 
     let file_appender = match tracing_appender::rolling::RollingFileAppender::builder()
@@ -78,28 +96,37 @@ pub fn init(state: SharedState, level: &str, max_log_files: usize) -> Option<Wor
         Ok(appender) => appender,
         Err(e) => {
             eprintln!("创建日志文件失败: {e}");
-            return None;
+            return;
         }
     };
-    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(format!("ntfy_windows={level},warn")));
+    let parsed_level = level
+        .trim()
+        .parse::<LevelFilter>()
+        .unwrap_or(LevelFilter::INFO);
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|spec| spec.parse::<Targets>().ok())
+        .unwrap_or_else(|| {
+            Targets::new()
+                .with_default(LevelFilter::WARN)
+                .with_target("ntfy_windows", parsed_level)
+        });
 
     let file_layer = tracing_subscriber::fmt::layer()
-        .with_writer(non_blocking)
+        .with_writer(file_appender)
         .with_ansi(false)
         .with_target(true)
         .with_level(true);
 
+    let gui_layer = enable_gui_buffer.then(|| GuiLayer::new(state));
+
     let subscriber = tracing_subscriber::registry()
         .with(filter)
         .with(file_layer)
-        .with(GuiLayer::new(state));
+        .with(gui_layer);
 
     if let Err(e) = tracing::subscriber::set_global_default(subscriber) {
         eprintln!("初始化日志失败: {e}");
     }
-
-    Some(guard)
 }

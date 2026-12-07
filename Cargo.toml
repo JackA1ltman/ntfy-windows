@@ -21,23 +21,22 @@ ab_glyph = "0.2"
 anyhow = "1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
-eframe = "0.27"
+eframe = { version = "0.27", default-features = false, features = ["glow"] }
 futures-util = "0.3"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp"] }
 open = "5"
 raw-window-handle = "0.6"
 rfd = "0.14"
-reqwest = { version = "0.12", features = ["json", "stream", "gzip", "brotli", "deflate"] }
+reqwest = { version = "0.12", default-features = false, features = ["default-tls", "stream", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sys-locale = "0.3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal", "fs", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
-toml = "0.8"
+toml = { version = "0.8", default-features = false, features = ["parse"] }
 tracing = "0.1"
 tracing-appender = "0.2"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }
 tray-icon = "0.19"
 
 [target.'cfg(windows)'.dependencies]
@@ -45,19 +44,25 @@ windows = { version = "0.58", features = [
     "Data_Xml_Dom",
     "Foundation",
     "Foundation_Collections",
+    "Graphics_Imaging",
+    "Storage_Streams",
     "UI_Notifications",
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_Memory",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-winreg = "0.52"
 
 [profile.release]
-opt-level = 3
+opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+panic = "abort"

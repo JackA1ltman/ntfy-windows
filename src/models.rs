@@ -32,7 +32,7 @@ pub struct NtfyMessage {
     #[serde(default)]
     pub actions: Vec<NtfyAction>,
     #[serde(default)]
-    pub attachment: Option<NtfyAttachment>,
+    pub attachment: Option<Box<NtfyAttachment>>,
     #[serde(default)]
     pub icon: Option<String>,
     #[serde(default)]

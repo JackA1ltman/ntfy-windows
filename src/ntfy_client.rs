@@ -58,6 +58,10 @@ impl NtfyClient {
         })
     }
 
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     fn authorize(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match self.auth.method {
             AuthMethod::None => rb,
@@ -228,6 +232,9 @@ impl NtfyClient {
                                         }
                                     }
                                 }
+                            }
+                            if buffer.is_empty() && buffer.capacity() > 16 * 1024 {
+                                buffer.shrink_to(8192);
                             }
                             if buffer.len() > MAX_LINE_BYTES {
                                 let max = MAX_LINE_BYTES.to_string();

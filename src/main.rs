@@ -243,10 +243,11 @@ fn main() -> anyhow::Result<()> {
     }
 
     let state = SharedState::new(config.clone());
-    let _log_guard = logging::init(
+    logging::init(
         state.clone(),
         &config.logging.level,
         config.logging.max_log_files,
+        !options.no_gui,
     );
     config::ensure_data_dirs(&config);
 
@@ -304,55 +305,68 @@ fn main() -> anyhow::Result<()> {
     let notifier = Arc::new(WindowsNotifier::new(&config.notification.app_id));
 
     // The daemon is I/O bound (one long-lived subscription stream plus the
-    // occasional attachment download), so a small fixed worker pool is enough.
-    // The default is one worker per CPU core, each with a 2 MiB stack, which is
-    // wasteful on high-core-count machines.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(8)
-        .thread_name("ntfy-rt")
-        .thread_stack_size(1024 * 1024)
-        .enable_all()
-        .build()
-        .context("创建 tokio 运行时失败")?;
-
+    // occasional attachment download), so a single-threaded tokio runtime on
+    // one dedicated background thread is enough and avoids extra worker stacks.
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Command>();
     let cancel = CancellationToken::new();
 
-    let http = reqwest::Client::builder()
-        .user_agent(format!("ntfy-windows/{}", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(20))
-        .build()
-        .context("创建 HTTP 客户端失败")?;
+    state.load_history();
 
     let daemon = Daemon {
         state: state.clone(),
         notifier: notifier.clone(),
         cmd_rx,
         cancel: cancel.clone(),
-        http,
     };
-    runtime.spawn(daemon.run());
-
-    // Periodically persist history so a crash does not lose everything.
-    {
-        let state = state.clone();
-        let cancel = cancel.clone();
-        runtime.spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(30));
-            loop {
-                ticker.tick().await;
-                if cancel.is_cancelled() {
-                    break;
+    let rt_state = state.clone();
+    let rt_cancel = cancel.clone();
+    let rt_thread = std::thread::Builder::new()
+        .name("ntfy-rt".to_string())
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(4)
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    error!("创建 tokio 运行时失败: {e}");
+                    return;
                 }
-                if state.take_dirty() {
-                    state.save_history();
-                }
-            }
-        });
-    }
+            };
+            runtime.block_on(async move {
+                let history_state = rt_state;
+                let history_cancel = rt_cancel;
+                let history_task = tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(Duration::from_secs(30));
+                    loop {
+                        tokio::select! {
+                            _ = history_cancel.cancelled() => break,
+                            _ = ticker.tick() => {
+                                if history_state.take_dirty() {
+                                    history_state.save_history();
+                                }
+                            }
+                        }
+                    }
+                });
+                daemon.run().await;
+                let _ = history_task.await;
+            });
+        })
+        .context("启动后台运行时线程失败")?;
 
-    state.load_history();
+    let wait_ctrl_c = || {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            rt.block_on(async {
+                let _ = tokio::signal::ctrl_c().await;
+            });
+        }
+    };
 
     if options.no_gui {
         info!("{}", crate::i18n::tr("以无界面模式运行"));
@@ -367,23 +381,14 @@ fn main() -> anyhow::Result<()> {
                         &[("err", err.as_str())]
                     )
                 );
-                runtime.block_on(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                });
+                wait_ctrl_c();
             }
         }
         #[cfg(not(windows))]
         {
             info!("{}", crate::i18n::tr("按 Ctrl-C 退出"));
-            runtime.block_on(async {
-                let _ = tokio::signal::ctrl_c().await;
-            });
+            wait_ctrl_c();
         }
-        let _ = cmd_tx.send(Command::Shutdown);
-        cancel.cancel();
-        std::thread::sleep(Duration::from_millis(300));
-        state.save_history();
-        runtime.shutdown_timeout(Duration::from_secs(3));
     } else {
         info!("{}", crate::i18n::tr("启动图形界面"));
         if let Err(e) = gui::run(state.clone(), cmd_tx.clone(), config.clone(), options.minimized) {
@@ -393,12 +398,13 @@ fn main() -> anyhow::Result<()> {
                 crate::i18n::tr_args("图形界面退出: {err}", &[("err", err.as_str())])
             );
         }
-        let _ = cmd_tx.send(Command::Shutdown);
-        cancel.cancel();
-        std::thread::sleep(Duration::from_millis(300));
-        state.save_history();
-        runtime.shutdown_timeout(Duration::from_secs(3));
     }
+
+    let _ = cmd_tx.send(Command::Shutdown);
+    cancel.cancel();
+    std::thread::sleep(Duration::from_millis(300));
+    state.save_history();
+    let _ = rt_thread;
 
     info!("{}", crate::i18n::tr("已退出"));
     Ok(())

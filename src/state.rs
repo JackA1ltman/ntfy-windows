@@ -111,7 +111,7 @@ impl HistoryEntry {
 pub struct LogEntry {
     pub time: DateTime<Local>,
     pub level: Level,
-    pub target: String,
+    pub target: &'static str,
     pub message: String,
 }
 
@@ -227,12 +227,12 @@ impl SharedState {
     }
 
     /// Append a log line. Uses a dedicated mutex to avoid deadlocks with `lock()`.
-    pub fn push_log(&self, level: Level, target: &str, message: &str) {
+    pub fn push_log(&self, level: Level, target: &'static str, message: &str) {
         let mut guard = self.logs.lock().unwrap_or_else(|e| e.into_inner());
         guard.entries.push_back(LogEntry {
             time: Local::now(),
             level,
-            target: target.to_string(),
+            target,
             message: message.to_string(),
         });
         while guard.entries.len() > MAX_LOGS {
@@ -244,6 +244,7 @@ impl SharedState {
     pub fn clear_logs(&self) {
         let mut guard = self.logs.lock().unwrap_or_else(|e| e.into_inner());
         guard.entries.clear();
+        guard.entries.shrink_to_fit();
         guard.snapshot = Some(Arc::new(Vec::new()));
         guard.dirty = false;
     }
@@ -313,6 +314,7 @@ impl SharedState {
         {
             let mut s = self.lock();
             s.history.clear();
+            s.history.shrink_to_fit();
             s.dirty = true;
         }
         self.wake();
@@ -340,17 +342,22 @@ impl SharedState {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(text) = serde_json::to_string_pretty(&entries) {
-            let _ = std::fs::write(path, text);
+        if let Ok(file) = std::fs::File::create(path) {
+            use std::io::Write as _;
+            let mut writer = std::io::BufWriter::new(file);
+            if serde_json::to_writer(&mut writer, &entries).is_ok() {
+                let _ = writer.flush();
+            }
         }
     }
 
     pub fn load_history(&self) {
         let path = crate::config::history_path();
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Ok(file) = std::fs::File::open(path) else {
             return;
         };
-        let Ok(entries) = serde_json::from_str::<Vec<HistoryEntry>>(&text) else {
+        let reader = std::io::BufReader::new(file);
+        let Ok(entries) = serde_json::from_reader::<_, Vec<HistoryEntry>>(reader) else {
             return;
         };
         let mut s = self.lock();
@@ -359,5 +366,6 @@ impl SharedState {
         while s.history.len() > limit {
             s.history.pop_back();
         }
+        s.history.shrink_to_fit();
     }
 }

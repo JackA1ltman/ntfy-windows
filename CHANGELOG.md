@@ -20,13 +20,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The CJK / symbol font bytes are now loaded once and kept in static memory
-  (`FontData::from_static`), so epaint borrows them instead of holding a second copy of the
-  ~20 MB font data. First launch loads `msyh.ttc` and `seguisym.ttf` once (cached by path).
+- Shrink the release binary by ~73% (~10.1 MB → ~2.8 MB): enable `opt-level = "z"` and
+  `panic = "abort"`, strip unused `eframe`/`reqwest`/`tracing-subscriber`/`tokio`/`toml`
+  features, and replace the pure-Rust `image` and `winreg` crates with native Windows WIC
+  (`Windows.Graphics.Imaging`) and Win32 registry APIs.
+- Map system UI/CJK/symbol/emoji fonts read-only via `CreateFileMappingW` / `MapViewOfFile`
+  instead of reading the whole font files (~21 MB) into private heap memory, and use system
+  fonts in place of `eframe`'s embedded default fonts.
+- Write rolling log files directly (dropping `tracing_appender::non_blocking`'s 128k-slot
+  ring buffer and worker thread), skip the in-memory GUI log buffer in `--no-gui` mode, run
+  the daemon on a single-threaded `tokio` runtime, virtualize the GUI Logs view with
+  `ScrollArea::show_rows`, and make `i18n::tr` zero-allocation.
+- Stream non-image file attachments directly to disk instead of buffering and copying them in
+  memory, and box `NtfyMessage::attachment` so history entries without attachments stay
+  compact.
 - History entries no longer store the id/topic/title/message/priority/tags twice; they are
   read from the stored `raw` message via accessors.
 
 ### Fixed
+
+- Share `NtfyClient`'s `reqwest::Client` for attachment and icon downloads instead of
+  maintaining a second client that ignored `server.insecure_tls`.
 
 - Bound the notification queue (64 toasts) and the NDJSON / SSE line buffer (1 MiB), so a
   burst or a runaway line drops/disconnects instead of growing memory without limit.

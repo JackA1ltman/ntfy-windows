@@ -13,20 +13,38 @@
 //! the binary. A file under `<exe dir>/lang/<code>.toml` overrides/extends it,
 //! so new languages can be added **without recompiling**.
 
-use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 const EN_US: &str = include_str!("../lang/en-US.toml");
 const ZH_CN: &str = include_str!("../lang/zh-CN.toml");
 
-fn current() -> &'static RwLock<HashMap<String, String>> {
-    static CURRENT: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
+static HAS_TRANSLATIONS: AtomicBool = AtomicBool::new(false);
+
+fn current() -> &'static RwLock<HashMap<String, &'static str>> {
+    static CURRENT: OnceLock<RwLock<HashMap<String, &'static str>>> = OnceLock::new();
     CURRENT.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn parse(text: &str) -> HashMap<String, String> {
+/// Deduplicated string interner for loaded translations so `tr()` can return
+/// `&'static str` with zero per-call heap allocations and switching languages
+/// repeatedly never leaks duplicates.
+fn intern(s: String) -> &'static str {
+    static POOL: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&existing) = guard.get(s.as_str()) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(s.into_boxed_str());
+    guard.insert(leaked);
+    leaked
+}
+
+fn parse(text: &str) -> HashMap<String, &'static str> {
     match toml::from_str::<HashMap<String, String>>(text) {
-        Ok(map) => map,
+        Ok(map) => map.into_iter().map(|(k, v)| (k, intern(v))).collect(),
         Err(e) => {
             tracing::warn!("语言文件解析失败（将回退到中文/英文）: {e}");
             HashMap::new()
@@ -65,27 +83,73 @@ pub fn set_language(language: &str) {
         map.extend(parse(&text));
     }
 
+    let has_entries = !map.is_empty();
     *current().write().unwrap_or_else(|e| e.into_inner()) = map;
+    HAS_TRANSLATIONS.store(has_entries, Ordering::Release);
 }
 
-/// Translate a source string.
+/// Translate a source string without allocating.
 ///
-/// The Chinese source string is the fallback, so `zh-CN` works without a file
-/// and any key missing from another language still shows something reasonable.
-pub fn tr(key: &str) -> String {
+/// The Chinese source string is the fallback, so `zh-CN` hits the lock-free
+/// fast path and returns `key` directly.
+pub fn tr(key: &'static str) -> &'static str {
+    if !HAS_TRANSLATIONS.load(Ordering::Acquire) {
+        return key;
+    }
     if let Ok(map) = current().read() {
-        if let Some(value) = map.get(key) {
-            return value.clone();
+        if let Some(&value) = map.get(key) {
+            return value;
         }
     }
-    key.to_string()
+    key
 }
 
-/// Translate with `{name}` placeholders replaced by `args`.
-pub fn tr_args(key: &str, args: &[(&str, &str)]) -> String {
-    let mut text = tr(key);
-    for (name, value) in args {
-        text = text.replace(&format!("{{{name}}}"), value);
+/// Translate with `{name}` placeholders replaced by `args` in a single pass.
+pub fn tr_args(key: &'static str, args: &[(&str, &str)]) -> String {
+    let template = tr(key);
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('}') {
+            let name = &after_open[..close];
+            if let Some((_, val)) = args.iter().find(|(k, _)| *k == name) {
+                out.push_str(val);
+            } else {
+                out.push_str(&rest[open..open + 1 + close + 1]);
+            }
+            rest = &after_open[close + 1..];
+        } else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        }
     }
-    text
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tr_and_tr_args_work_for_zh_and_en() {
+        set_language("zh-CN");
+        assert_eq!(tr("设置"), "设置");
+        assert_eq!(
+            tr_args("已导出到 {path}", &[("path", "C:\\a.json")]),
+            "已导出到 C:\\a.json"
+        );
+
+        set_language("en-US");
+        assert_eq!(tr("设置"), "Settings");
+        assert_eq!(
+            tr_args("已导出到 {path}", &[("path", "C:\\a.json")]),
+            "Exported to C:\\a.json"
+        );
+        // Unknown placeholders stay intact.
+        assert_eq!(tr_args("hello {unknown}", &[("other", "x")]), "hello {unknown}");
+    }
 }

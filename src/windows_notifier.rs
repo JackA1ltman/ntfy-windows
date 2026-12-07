@@ -126,19 +126,52 @@ fn set_process_aumid(app_id: &str) -> Result<()> {
 
 #[cfg(windows)]
 fn register_aumid(app_id: &str, app_name: &str, icon: Option<&str>) -> Result<()> {
-    use winreg::enums::HKEY_CURRENT_USER;
-    use winreg::RegKey;
+    use windows::core::HSTRING;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
 
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let path = format!("Software\\Classes\\AppUserModelId\\{app_id}");
-    let (key, _) = hkcu.create_subkey(&path)?;
-    key.set_value("DisplayName", &app_name)?;
-    if let Some(icon) = icon {
-        if !icon.is_empty() {
-            key.set_value("IconUri", &icon)?;
-        }
+    fn set_reg_sz(hkey: HKEY, name: &str, value: &str) -> Result<()> {
+        let name = HSTRING::from(name);
+        let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes =
+            unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
+        unsafe { RegSetValueExW(hkey, &name, 0, REG_SZ, Some(bytes)).ok()? };
+        Ok(())
     }
-    Ok(())
+
+    let path = HSTRING::from(format!("Software\\Classes\\AppUserModelId\\{app_id}"));
+    let mut hkey = HKEY::default();
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &path,
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .ok()?;
+    }
+
+    let res = (|| {
+        set_reg_sz(hkey, "DisplayName", app_name)?;
+        if let Some(icon) = icon {
+            if !icon.is_empty() {
+                set_reg_sz(hkey, "IconUri", icon)?;
+            }
+        }
+        Ok(())
+    })();
+
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    res
 }
 
 #[cfg(windows)]
@@ -252,12 +285,12 @@ fn build_xml(c: &ToastContent) -> String {
     }
     if scenario == "alarm" {
         actions.push_str("<action content=\"");
-        actions.push_str(&escape_attr(&crate::i18n::tr("稍后提醒")));
+        actions.push_str(&escape_attr(crate::i18n::tr("稍后提醒")));
         actions.push_str("\" activationType=\"system\" arguments=\"snooze\"/>");
     }
     if scenario == "reminder" || scenario == "alarm" || !actions.is_empty() {
         actions.push_str("<action content=\"");
-        actions.push_str(&escape_attr(&crate::i18n::tr("忽略")));
+        actions.push_str(&escape_attr(crate::i18n::tr("忽略")));
         actions.push_str("\" activationType=\"system\" arguments=\"dismiss\"/>");
     }
     if !actions.is_empty() {

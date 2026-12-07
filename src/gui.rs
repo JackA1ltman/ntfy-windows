@@ -133,8 +133,8 @@ impl GuiApp {
         }
         if hide {
             hide_window_native(hwnd);
+            spawn_hide_watchdog(hwnd, force_hide.clone());
         }
-        spawn_hide_watchdog(hwnd, force_hide.clone());
         if let Some(ids) = tray_ids {
             tracing::info!("{}", crate::i18n::tr("系统托盘已创建"));
             install_tray_handlers(
@@ -966,14 +966,11 @@ impl GuiApp {
                         }
                     }
                     if !query.is_empty() {
-                        let haystack = format!(
-                            "{} {} {}",
-                            entry.title(),
-                            entry.message(),
-                            entry.topic()
-                        )
-                        .to_lowercase();
-                        if !haystack.contains(&query) {
+                        let title = entry.title();
+                        let matched = contains_ignore_case(entry.topic(), &query)
+                            || contains_ignore_case(title.as_ref(), &query)
+                            || contains_ignore_case(entry.message(), &query);
+                        if !matched {
                             continue;
                         }
                     }
@@ -1076,21 +1073,28 @@ impl GuiApp {
         ui.separator();
 
         let logs = self.state.logs();
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                for entry in logs.iter().rev() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.weak(entry.time.format("%H:%M:%S").to_string());
-                        ui.colored_label(level_color(entry.level), format!("{:<5}", entry.level));
-                        ui.label(entry.message.as_str());
-                    });
-                }
-                if logs.is_empty() {
-                    ui.weak(crate::i18n::tr("暂无日志。"));
-                }
-            });
+        if logs.is_empty() {
+            ui.weak(crate::i18n::tr("暂无日志。"));
+        } else {
+            let row_height =
+                ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show_rows(ui, row_height, logs.len(), |ui, row_range| {
+                    let len = logs.len();
+                    for row in row_range {
+                        let entry = &logs[len - 1 - row];
+                        ui.horizontal(|ui| {
+                            ui.weak(entry.time.format("%H:%M:%S").to_string());
+                            ui.colored_label(
+                                level_color(entry.level),
+                                format!("{:<5}", entry.level),
+                            );
+                            ui.label(entry.message.as_str());
+                        });
+                    }
+                });
+        }
     }
 
     fn about(&mut self, ui: &mut egui::Ui) {
@@ -1222,19 +1226,23 @@ fn install_tray_handlers(
     ));
 }
 
-/// Hide the window while `force_hide` is set (also counters eframe's first-frame
-/// `set_visible(true)` at startup). Only acts when the window is visible, so it
-/// never spins on an already-hidden window.
+/// Briefly counter eframe's first-frame `set_visible(true)` when launched with
+/// `--minimized`, then exit so no background watchdog thread stays alive.
 fn spawn_hide_watchdog(hwnd: isize, force_hide: Arc<AtomicBool>) {
     if hwnd == 0 {
         return;
     }
     std::thread::Builder::new()
         .name("hide-watchdog".to_string())
-        .spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(300));
-            if force_hide.load(Ordering::SeqCst) && is_window_visible(hwnd) {
-                hide_window_native(hwnd);
+        .spawn(move || {
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(250));
+                if !force_hide.load(Ordering::SeqCst) {
+                    break;
+                }
+                if is_window_visible(hwnd) {
+                    hide_window_native(hwnd);
+                }
             }
         })
         .ok();
@@ -1282,7 +1290,7 @@ fn show_window_native(hwnd: isize, ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-/// Hide the main window directly via Win32.
+/// Hide the main window directly via Win32 and ask Windows to trim idle pages.
 ///
 /// We minimize *before* hiding: eframe drops pending repaint entries for
 /// minimized windows, which prevents the `ControlFlow::Poll` spin that happens
@@ -1292,11 +1300,14 @@ fn hide_window_native(hwnd: isize) {
     #[cfg(windows)]
     if hwnd != 0 {
         use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+        use windows::Win32::System::Threading::GetCurrentProcess;
         use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_MINIMIZE};
         let handle = HWND(hwnd as *mut core::ffi::c_void);
         unsafe {
             let _ = ShowWindow(handle, SW_MINIMIZE);
             let _ = ShowWindow(handle, SW_HIDE);
+            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 }
@@ -1357,15 +1368,13 @@ fn apply_theme(ctx: &egui::Context, theme: &str) {
     }
 }
 
-/// Install CJK + symbol fallback fonts so Chinese text and UI icons render
-/// instead of tofu boxes.
-///
-/// egui ships only Latin + emoji fonts. We append a system CJK font (for
-/// Chinese) and Segoe UI Symbol (for symbols such as the power icon) to both
-/// the proportional and monospace families.
+/// Install system Latin, Monospace, CJK, emoji and symbol fonts via read-only
+/// memory mapping so we neither embed egui's ~750 KB default fonts in the
+/// binary nor hold ~21 MB of font bytes in private heap memory.
 fn setup_fonts(ctx: &egui::Context, custom_path: &str) {
     let mut fonts = egui::FontDefinitions::default();
-    let mut added: Vec<String> = Vec::new();
+    let mut prop_order: Vec<String> = Vec::new();
+    let mut mono_order: Vec<String> = Vec::new();
 
     let custom_path = custom_path.trim();
     if !custom_path.is_empty() {
@@ -1374,7 +1383,8 @@ fn setup_fonts(ctx: &egui::Context, custom_path: &str) {
                 fonts
                     .font_data
                     .insert("custom".to_owned(), egui::FontData::from_static(bytes));
-                added.push("custom".to_owned());
+                prop_order.push("custom".to_owned());
+                mono_order.push("custom".to_owned());
             }
             Ok(_) => tracing::warn!(
                 "{}",
@@ -1393,9 +1403,31 @@ fn setup_fonts(ctx: &egui::Context, custom_path: &str) {
         }
     }
 
+    if let Some((path, bytes)) = load_first_font(LATIN_FONTS) {
+        tracing::debug!(
+            "{}",
+            crate::i18n::tr_args("已加载字体: {path}", &[("path", path.as_str())])
+        );
+        fonts
+            .font_data
+            .insert("latin".to_owned(), egui::FontData::from_static(bytes));
+        prop_order.push("latin".to_owned());
+    }
+    if let Some((path, bytes)) = load_first_font(MONO_FONTS) {
+        tracing::debug!(
+            "{}",
+            crate::i18n::tr_args("已加载字体: {path}", &[("path", path.as_str())])
+        );
+        fonts
+            .font_data
+            .insert("mono".to_owned(), egui::FontData::from_static(bytes));
+        mono_order.push("mono".to_owned());
+    }
+
     for (name, candidates) in [
-        ("cjk", &CJK_FONTS[..]),
-        ("symbol", &SYMBOL_FONTS[..]),
+        ("cjk", CJK_FONTS),
+        ("symbol", SYMBOL_FONTS),
+        ("emoji", EMOJI_FONTS),
     ] {
         if let Some((path, bytes)) = load_first_font(candidates) {
             tracing::info!(
@@ -1405,11 +1437,12 @@ fn setup_fonts(ctx: &egui::Context, custom_path: &str) {
             fonts
                 .font_data
                 .insert(name.to_owned(), egui::FontData::from_static(bytes));
-            added.push(name.to_owned());
+            prop_order.push(name.to_owned());
+            mono_order.push(name.to_owned());
         }
     }
 
-    if added.is_empty() {
+    if fonts.font_data.is_empty() {
         tracing::warn!(
             "{}",
             crate::i18n::tr("未找到可用的中文字体/符号字体，界面中部分字符可能显示为方块")
@@ -1417,14 +1450,31 @@ fn setup_fonts(ctx: &egui::Context, custom_path: &str) {
         return;
     }
 
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        let list = fonts.families.entry(family).or_default();
-        for name in &added {
-            list.push(name.clone());
-        }
+    if prop_order.is_empty() {
+        prop_order.extend(mono_order.iter().cloned());
     }
+    if mono_order.is_empty() {
+        mono_order.extend(prop_order.iter().cloned());
+    }
+
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .extend(prop_order);
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .extend(mono_order);
     ctx.set_fonts(fonts);
 }
+
+/// Windows Latin UI fonts, in order of preference.
+const LATIN_FONTS: &[&str] = &["segoeui.ttf", "arial.ttf", "tahoma.ttf"];
+
+/// Windows monospace fonts, in order of preference.
+const MONO_FONTS: &[&str] = &["consola.ttf", "lucon.ttf", "cour.ttf"];
 
 /// Windows CJK fonts, in order of preference.
 const CJK_FONTS: &[&str] = &[
@@ -1439,6 +1489,9 @@ const CJK_FONTS: &[&str] = &[
     "NotoSansCJK-Regular.ttc",
     "SourceHanSansSC-Regular.otf",
 ];
+
+/// Windows emoji fonts, in order of preference.
+const EMOJI_FONTS: &[&str] = &["seguiemj.ttf"];
 
 /// Windows symbol fonts, in order of preference.
 const SYMBOL_FONTS: &[&str] = &[
@@ -1466,13 +1519,11 @@ fn load_first_font(candidates: &[&str]) -> Option<(String, &'static [u8])> {
     None
 }
 
-/// Read a font file once and keep its bytes for the lifetime of the program.
+/// Map a font file read-only into the process address space and cache the slice.
 ///
-/// `egui::FontData::from_owned` makes epaint clone the bytes again when it
-/// builds the ab_glyph font, so a runtime-loaded font ends up in memory twice.
-/// Leaking the bytes and using `FontData::from_static` lets epaint *borrow*
-/// them instead, halving the font's memory. The per-path cache guarantees a
-/// font is never leaked more than once, even if the settings are re-applied.
+/// On Windows, `MapViewOfFile(FILE_MAP_READ)` shares the OS file cache across
+/// processes and faults in only the glyph pages actually touched, avoiding
+/// ~21 MB of private heap commit for `msyh.ttc` + `seguisym.ttf`.
 fn font_bytes(path: &std::path::Path) -> std::io::Result<&'static [u8]> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -1483,10 +1534,101 @@ fn font_bytes(path: &std::path::Path) -> std::io::Result<&'static [u8]> {
     if let Some(bytes) = guard.get(path) {
         return Ok(bytes);
     }
+    let mapped = map_file_readonly(path)?;
+    guard.insert(path.to_path_buf(), mapped);
+    Ok(mapped)
+}
+
+#[cfg(windows)]
+fn map_file_readonly(path: &std::path::Path) -> std::io::Result<&'static [u8]> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileSizeEx, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
+    };
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let file = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+    if file == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut size: i64 = 0;
+    if let Err(e) = unsafe { GetFileSizeEx(file, &mut size) } {
+        unsafe {
+            let _ = CloseHandle(file);
+        }
+        return Err(std::io::Error::from_raw_os_error(e.code().0));
+    }
+    if size <= 0 {
+        unsafe {
+            let _ = CloseHandle(file);
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "empty font file",
+        ));
+    }
+
+    let mapping = unsafe { CreateFileMappingW(file, None, PAGE_READONLY, 0, 0, PCWSTR::null()) };
+    unsafe {
+        let _ = CloseHandle(file);
+    }
+    let mapping = mapping.map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+
+    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
+    unsafe {
+        let _ = CloseHandle(mapping);
+    }
+    if view.Value.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // SAFETY: The read-only view remains valid for the lifetime of the process.
+    Ok(unsafe { std::slice::from_raw_parts(view.Value as *const u8, size as usize) })
+}
+
+#[cfg(not(windows))]
+fn map_file_readonly(path: &std::path::Path) -> std::io::Result<&'static [u8]> {
     let data = std::fs::read(path)?;
-    let leaked: &'static [u8] = Box::leak(data.into_boxed_slice());
-    guard.insert(path.to_path_buf(), leaked);
-    Ok(leaked)
+    Ok(Box::leak(data.into_boxed_slice()))
+}
+
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.is_empty() {
+            return true;
+        }
+        if n.len() > h.len() {
+            return false;
+        }
+        return h
+            .windows(n.len())
+            .any(|w| w.iter().zip(n).all(|(&a, &b)| a.to_ascii_lowercase() == b));
+    }
+    haystack.to_lowercase().contains(needle_lower)
 }
 
 fn status_color(status: ConnectionStatus) -> egui::Color32 {
@@ -1537,16 +1679,16 @@ fn transport_label(transport: Transport) -> &'static str {
 }
 
 /// Human readable label for the configured UI language.
-fn language_label(language: &str) -> String {
+fn language_label(language: &str) -> &'static str {
     match language {
-        "zh-CN" | "zh" => "简体中文".to_string(),
-        "en-US" | "en" => "English".to_string(),
+        "zh-CN" | "zh" => "简体中文",
+        "en-US" | "en" => "English",
         _ => crate::i18n::tr("跟随系统"),
     }
 }
 
 /// Human readable label for the UI theme.
-fn theme_label(theme: &str) -> String {
+fn theme_label(theme: &str) -> &'static str {
     if theme.eq_ignore_ascii_case("light") {
         crate::i18n::tr("浅色")
     } else {
@@ -1555,9 +1697,63 @@ fn theme_label(theme: &str) -> String {
 }
 
 /// Human readable label for the sticky notification scenario.
-fn scenario_label(scenario: &str) -> String {
+fn scenario_label(scenario: &str) -> &'static str {
     match scenario.trim().to_ascii_lowercase().as_str() {
         "alarm" => crate::i18n::tr("闹钟（留屏 + 循环提示音）"),
         _ => crate::i18n::tr("提醒（留屏直到处理）"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contains_ignore_case_works() {
+        assert!(contains_ignore_case("Hello World", "world"));
+        assert!(!contains_ignore_case("Hello", "world"));
+        assert!(contains_ignore_case("服务器告警 Alert", "alert"));
+        assert!(contains_ignore_case("服务器告警", "告警"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mmap_loads_system_fonts_cleanly() {
+        use ab_glyph::{Font as _, ScaleFont as _};
+
+        let (_, latin) = load_first_font(LATIN_FONTS).expect("should find a Windows Latin font");
+        let (_, cjk) = load_first_font(CJK_FONTS).expect("should find a Windows CJK font");
+        let (_, emoji) = load_first_font(EMOJI_FONTS).expect("should find a Windows Emoji font");
+        let (_, symbol) = load_first_font(SYMBOL_FONTS).expect("should find a Windows Symbol font");
+
+        let fonts = [
+            ab_glyph::FontRef::try_from_slice(latin).expect("parse latin"),
+            ab_glyph::FontRef::try_from_slice(cjk).expect("parse cjk"),
+            ab_glyph::FontRef::try_from_slice(emoji).expect("parse emoji"),
+            ab_glyph::FontRef::try_from_slice(symbol).expect("parse symbol"),
+        ];
+
+        let ui_icons = [
+            '⏻', '●', '→', '✖', '❌', '•', '⚙', 'ℹ', '🏠', '💾', '📂', '📄', '📎', '📡', '📤',
+            '📨', '🔄', '🔔', '🕘', '🖼',
+        ];
+        let mut missing = Vec::new();
+        for ch in ui_icons {
+            let has_outline = fonts.iter().any(|f| {
+                let id = f.glyph_id(ch);
+                if id.0 == 0 {
+                    return false;
+                }
+                let scaled = f.as_scaled(18.0);
+                scaled.outline_glyph(scaled.scaled_glyph(ch)).is_some()
+            });
+            if !has_outline {
+                missing.push(format!("{ch} (U+{:04X})", ch as u32));
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "UI icons missing rasterizable outlines: {missing:?}"
+        );
     }
 }
