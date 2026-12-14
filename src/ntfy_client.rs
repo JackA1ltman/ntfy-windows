@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{AuthConfig, AuthMethod, Config, Transport};
+use crate::config::{AuthConfig, AuthMethod, EffectiveSource, Transport};
 use crate::models::NtfyMessage;
 
 /// Largest single NDJSON/SSE line we accept. Real ntfy messages are far
@@ -37,24 +37,23 @@ pub struct NtfyClient {
 }
 
 impl NtfyClient {
-    pub fn new(config: &Config) -> Result<Self> {
+    pub fn from_source(source: &EffectiveSource) -> Result<Self> {
+        Self::from_parts(&source.base_url, source.insecure_tls, source.auth.clone())
+    }
+
+    pub fn from_parts(base_url: &str, insecure_tls: bool, auth: AuthConfig) -> Result<Self> {
         let mut builder = reqwest::Client::builder()
             .user_agent(format!("ntfy-windows/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(15));
-        if config.server.insecure_tls {
+        if insecure_tls {
             builder = builder.danger_accept_invalid_certs(true);
         }
         let http = builder.build()?;
-        let base_url = config.server.base_url.trim().trim_end_matches('/').to_string();
-        let base_url = if base_url.is_empty() {
-            "https://ntfy.sh".to_string()
-        } else {
-            base_url
-        };
+        let base_url = crate::config::normalized_base_url(base_url);
         Ok(Self {
             http,
             base_url,
-            auth: config.auth.clone(),
+            auth,
         })
     }
 
@@ -90,6 +89,7 @@ impl NtfyClient {
         &self,
         topics: &[String],
         transport: Transport,
+        since: Option<&str>,
         cancel: &CancellationToken,
         on_open: O,
         mut handler: F,
@@ -114,13 +114,16 @@ impl NtfyClient {
             )
         );
 
-        let rb = self
+        let mut rb = self
             .http
             .get(&url)
             .header(reqwest::header::ACCEPT, accept)
             .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .header(reqwest::header::CACHE_CONTROL, "no-cache")
             .version(reqwest::Version::HTTP_11);
+        if let Some(since) = since.filter(|s| !s.is_empty()) {
+            rb = rb.query(&[("since", since)]);
+        }
         let resp = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
             result = tokio::time::timeout(
@@ -259,6 +262,7 @@ impl NtfyClient {
     pub async fn run_ws<O, F, Fut>(
         &self,
         topics: &[String],
+        since: Option<&str>,
         cancel: &CancellationToken,
         on_open: O,
         mut handler: F,
@@ -269,7 +273,7 @@ impl NtfyClient {
         Fut: Future<Output = ()>,
     {
         let topic = Self::topic_path(topics)?;
-        let url = self.ws_url(&topic)?;
+        let url = self.ws_url(&topic, since)?;
         tracing::debug!(
             "{}",
             crate::i18n::tr_args("WebSocket 订阅 {url}", &[("url", url.as_str())])
@@ -334,26 +338,25 @@ impl NtfyClient {
         }
     }
 
-    /// Poll for messages newer than `since` (unix seconds). Returns the newest
-    /// timestamp seen.
+    /// Poll for messages newer than `since` (message id or unix seconds).
+    /// Returns the newest `(id, timestamp)` seen.
     pub async fn poll<F, Fut>(
         &self,
         topics: &[String],
-        since: i64,
+        since: &str,
         cancel: &CancellationToken,
         mut handler: F,
-    ) -> Result<i64>
+    ) -> Result<(Option<String>, i64)>
     where
         F: FnMut(NtfyMessage) -> Fut,
         Fut: Future<Output = ()>,
     {
         let topic = Self::topic_path(topics)?;
-        let since_str = since.to_string();
         let url = format!("{}/{}/json", self.base_url, topic);
         let rb = self
             .http
             .get(&url)
-            .query(&[("poll", "1"), ("since", since_str.as_str())])
+            .query(&[("poll", "1"), ("since", since)])
             .header(reqwest::header::ACCEPT, "application/x-ndjson")
             .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .header(reqwest::header::CACHE_CONTROL, "no-cache")
@@ -407,7 +410,8 @@ impl NtfyClient {
             bail!("{}", message);
         }
 
-        let mut newest = since;
+        let mut newest_time = since.parse::<i64>().unwrap_or(0);
+        let mut newest_id: Option<String> = None;
         for line in body.lines() {
             if cancel.is_cancelled() {
                 break;
@@ -421,16 +425,19 @@ impl NtfyClient {
                 continue;
             }
             if let Ok(msg) = serde_json::from_str::<NtfyMessage>(payload) {
-                if msg.time > newest {
-                    newest = msg.time;
+                if msg.is_message() && msg.time >= newest_time {
+                    newest_time = msg.time;
+                    if !msg.id.is_empty() {
+                        newest_id = Some(msg.id.clone());
+                    }
                 }
                 handler(msg).await;
             }
         }
-        Ok(newest)
+        Ok((newest_id, newest_time))
     }
 
-    fn ws_url(&self, topic: &str) -> Result<String> {
+    fn ws_url(&self, topic: &str, since: Option<&str>) -> Result<String> {
         let base = &self.base_url;
         let rest = if let Some(rest) = base.strip_prefix("https://") {
             format!("wss://{rest}")
@@ -445,7 +452,15 @@ impl NtfyClient {
                 crate::i18n::tr_args("无法识别服务器地址协议: {base}", &[("base", base.as_str())]);
             bail!("{}", message);
         };
-        Ok(format!("{rest}/{topic}/ws"))
+        if let Some(since) = since.filter(|s| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        }) {
+            Ok(format!("{rest}/{topic}/ws?since={since}"))
+        } else {
+            Ok(format!("{rest}/{topic}/ws"))
+        }
     }
 }
 

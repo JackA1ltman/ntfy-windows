@@ -145,6 +145,11 @@ mod tests {
 
         set_language("en-US");
         assert_eq!(tr("设置"), "Settings");
+        assert_eq!(tr("额外订阅源（多服务器）"), "Additional sources (multi-server)");
+        assert_eq!(
+            tr("后台静默模式运行中（双击程序可打开界面）"),
+            "Running silently in background (launch exe to open GUI)"
+        );
         assert_eq!(
             tr_args("已导出到 {path}", &[("path", "C:\\a.json")]),
             "Exported to C:\\a.json"

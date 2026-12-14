@@ -11,12 +11,15 @@
     "password": "",
     "token": ""
   },
+  "sources": [],
+  "topic_rules": [],
   "connection": {
     "transport": "auto",
     "retry_initial_secs": 2,
     "retry_max_secs": 120,
     "retry_max_attempts": 0,
-    "poll_interval_secs": 15
+    "poll_interval_secs": 15,
+    "catch_up": true
   },
   "notification": {
     "enabled": true,
@@ -35,7 +38,9 @@
     "files_dir": "",
     "max_file_mb": 20,
     "sticky_min_priority": 5,
-    "sticky_scenario": "reminder"
+    "sticky_scenario": "reminder",
+    "archive_retention_days": 30,
+    "max_archive_mb": 500
   },
   "ui": {
     "theme": "dark",

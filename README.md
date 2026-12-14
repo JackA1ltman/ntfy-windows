@@ -173,12 +173,15 @@ cargo build --release
     "password": "",
     "token": ""
   },
+  "sources": [],
+  "topic_rules": [],
   "connection": {
     "transport": "auto",
     "retry_initial_secs": 2,
     "retry_max_secs": 120,
     "retry_max_attempts": 0,
-    "poll_interval_secs": 15
+    "poll_interval_secs": 15,
+    "catch_up": true
   },
   "notification": {
     "enabled": true,
@@ -197,7 +200,9 @@ cargo build --release
     "files_dir": "",
     "max_file_mb": 20,
     "sticky_min_priority": 5,
-    "sticky_scenario": "reminder"
+    "sticky_scenario": "reminder",
+    "archive_retention_days": 30,
+    "max_archive_mb": 500
   },
   "ui": {
     "theme": "dark",
@@ -219,6 +224,7 @@ cargo build --release
 | --- | --- |
 | 配置 | `<程序目录>\config.json`（回退：`%APPDATA%\ntfy-windows\config.json`） |
 | 历史 | `%APPDATA%\ntfy-windows\history.json` |
+| 离线游标 | `%APPDATA%\ntfy-windows\cursors.json` |
 | 日志 | `%LOCALAPPDATA%\ntfy-windows\logs\ntfy-windows.YYYY-MM-DD.log` |
 | 图片 | `<image_dir>`（默认 `%LOCALAPPDATA%\ntfy-windows\images\`，文件名 `时间_主题_原名.jpg`；图标在 `images\icons\`） |
 | 文件 | `<files_dir>`（默认 `%LOCALAPPDATA%\ntfy-windows\files\`，文件名 `时间_主题_原名.ext`） |
@@ -256,8 +262,11 @@ cargo build --release
 
 > 订阅地址遵循 ntfy 官方 API：主题在**路径**中，如 `https://host/{topic}/json`、`/{topic}/sse`、
 > `/{topic}/ws`；多主题用逗号：`/{topic1,topic2}/json`。
-- **单实例**：程序通过本机回环端口（`127.0.0.1:49723`）保证同一时间只有一个实例运行，
-  重复启动会直接退出并在日志中提示。
+- **单实例**：程序通过本机回环端口（`127.0.0.1:49723`）保证同一时间只有一个实例运行。
+  当后台已在运行（包括 `--no-gui` 静默模式）而用户再次双击打开程序时，会弹出提示框让你选择「打开图形界面（GUI）」或「关闭提示并保持后台静默」；`--no-gui` 模式下右键托盘菜单也会显示当前处于后台静默模式的提醒。
+- **离线补收与去重**：开启 `connection.catch_up`（默认 `true`）后，按订阅源持久化最后收到的消息 ID（`cursors.json`），断线重连或开机启动时自动带 `?since=` 补收离线缓存消息，并基于消息 ID 自动去重。
+- **多订阅源与分主题策略**：除主服务器外，可在 `sources` 中添加多个额外 ntfy 服务器并发订阅，并在 `topic_rules` 中为单个主题（或 `订阅源名/主题名`）独立配置静音、仅记历史不弹窗、优先级与常驻阈值或自定义图标。
+- **归档自动清理**：`notification.archive_retention_days`（默认 30 天）与 `notification.max_archive_mb`（默认 500 MB）会自动清理过期或超限的图片与附件归档（设为 `0` 表示不限制）。
 - **托盘退出**：托盘菜单与窗口右上角的「退出」按钮都会真正结束进程；
   关闭窗口（X）则最小化到托盘（可在设置中关闭该行为）。
 
@@ -361,8 +370,8 @@ cargo wix
   **常驻屏幕**直到用户处理；`alarm` 额外循环提示音。
 - `tags` 中已知的表情短代码会转成 emoji 并加在标题前，未知标签以 `#tag` 形式附在正文末尾。
 - `click` 作为 Toast 的主体点击行为（`activationType="protocol"`，用默认浏览器打开）。
-- `actions` 中类型为 `view` 的按钮会转为 Toast 动作按钮（最多 4 个，另附「忽略」）。
-  `broadcast`（Android 专用）与 `http` 动作在 Windows 上会被忽略。
+- `actions` 中类型为 `view`（打开链接）与 `http`（后台发起 HTTP 请求，支持自定义 method / headers / body）的按钮都会转为 Toast 动作按钮（最多 4 个，另附「忽略」）。
+  `broadcast`（Android 专用）在 Windows 上会被忽略。
 
 ---
 

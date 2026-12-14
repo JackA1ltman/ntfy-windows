@@ -18,6 +18,11 @@ pub struct Config {
     pub autostart: bool,
     pub server: ServerConfig,
     pub auth: AuthConfig,
+    /// Additional ntfy server sources subscribed in parallel with the primary
+    /// `server` / `auth` / `topics`.
+    pub sources: Vec<SubscriptionSource>,
+    /// Per-topic notification overrides (mute, history-only, priority, icon).
+    pub topic_rules: Vec<TopicRule>,
     pub connection: ConnectionConfig,
     pub notification: NotificationConfig,
     pub ui: UiConfig,
@@ -31,11 +36,172 @@ impl Default for Config {
             autostart: false,
             server: ServerConfig::default(),
             auth: AuthConfig::default(),
+            sources: Vec::new(),
+            topic_rules: Vec::new(),
             connection: ConnectionConfig::default(),
             notification: NotificationConfig::default(),
             ui: UiConfig::default(),
             logging: LoggingConfig::default(),
         }
+    }
+}
+
+/// An additional ntfy server source with its own URL, credentials and topics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubscriptionSource {
+    pub name: String,
+    pub enabled: bool,
+    pub base_url: String,
+    pub insecure_tls: bool,
+    pub auth: AuthConfig,
+    pub topics: Vec<String>,
+}
+
+impl Default for SubscriptionSource {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+            base_url: "https://ntfy.sh".to_string(),
+            insecure_tls: false,
+            auth: AuthConfig::default(),
+            topics: Vec::new(),
+        }
+    }
+}
+
+/// Per-topic notification policy override.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TopicRule {
+    /// Topic name, or `source_name/topic` to scope to a specific source.
+    pub topic: String,
+    /// Suppress toast sound for this topic.
+    pub muted: bool,
+    /// Record in history only without showing a Windows toast.
+    pub history_only: bool,
+    /// Override minimum toast priority (`0` = inherit global `min_priority`).
+    pub min_priority: i32,
+    /// Override sticky threshold (`-1` = inherit global, `0` = never sticky, `1..=5` = sticky).
+    pub sticky_min_priority: i32,
+    /// Optional custom icon path for toasts from this topic.
+    pub app_icon: String,
+}
+
+impl Default for TopicRule {
+    fn default() -> Self {
+        Self {
+            topic: String::new(),
+            muted: false,
+            history_only: false,
+            min_priority: 0,
+            sticky_min_priority: -1,
+            app_icon: String::new(),
+        }
+    }
+}
+
+/// Normalized subscription source ready to be spawned by the daemon.
+#[derive(Debug, Clone)]
+pub struct EffectiveSource {
+    /// Stable key used for persisting the `?since=` catch-up cursor.
+    pub cursor_key: String,
+    /// Display name (empty for the primary server).
+    pub name: String,
+    pub base_url: String,
+    pub insecure_tls: bool,
+    pub auth: AuthConfig,
+    pub topics: Vec<String>,
+}
+
+impl Config {
+    /// Collect all enabled subscription sources (primary + extra `sources`).
+    pub fn effective_sources(&self) -> Vec<EffectiveSource> {
+        let mut out = Vec::new();
+        let primary_topics: Vec<String> = self
+            .topics
+            .iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !primary_topics.is_empty() {
+            let base = normalized_base_url(&self.server.base_url);
+            out.push(EffectiveSource {
+                cursor_key: format!("primary:{base}"),
+                name: String::new(),
+                base_url: base,
+                insecure_tls: self.server.insecure_tls,
+                auth: self.auth.clone(),
+                topics: primary_topics,
+            });
+        }
+        for (idx, src) in self.sources.iter().enumerate() {
+            if !src.enabled {
+                continue;
+            }
+            let topics: Vec<String> = src
+                .topics
+                .iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect();
+            if topics.is_empty() {
+                continue;
+            }
+            let base = normalized_base_url(&src.base_url);
+            let name = if src.name.trim().is_empty() {
+                format!("source-{}", idx + 1)
+            } else {
+                src.name.trim().to_string()
+            };
+            out.push(EffectiveSource {
+                cursor_key: format!("source:{name}:{base}"),
+                name,
+                base_url: base,
+                insecure_tls: src.insecure_tls,
+                auth: src.auth.clone(),
+                topics,
+            });
+        }
+        out
+    }
+
+    /// Total number of configured topics across primary and enabled extra sources.
+    pub fn total_topic_count(&self) -> usize {
+        let primary = self.topics.iter().filter(|t| !t.trim().is_empty()).count();
+        let extra: usize = self
+            .sources
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.topics.iter().filter(|t| !t.trim().is_empty()).count())
+            .sum();
+        primary + extra
+    }
+
+    /// Look up the most specific per-topic rule (`source/topic` first, then `topic`).
+    pub fn topic_rule(&self, source_name: &str, topic: &str) -> Option<&TopicRule> {
+        let topic = topic.trim();
+        if !source_name.is_empty() {
+            let qualified = format!("{source_name}/{topic}");
+            if let Some(rule) = self
+                .topic_rules
+                .iter()
+                .find(|r| r.topic.trim() == qualified)
+            {
+                return Some(rule);
+            }
+        }
+        self.topic_rules.iter().find(|r| r.topic.trim() == topic)
+    }
+}
+
+pub fn normalized_base_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        "https://ntfy.sh".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -117,6 +283,10 @@ pub struct NotificationConfig {
     pub sticky_min_priority: i32,
     /// Scenario used for sticky notifications: `"reminder"` or `"alarm"`.
     pub sticky_scenario: String,
+    /// Automatically delete archived images/files older than this many days (`0` = unlimited).
+    pub archive_retention_days: u32,
+    /// Maximum total size (in MB) of archived images + files (`0` = unlimited).
+    pub max_archive_mb: u64,
 }
 
 impl Default for NotificationConfig {
@@ -139,6 +309,8 @@ impl Default for NotificationConfig {
             max_file_mb: 20,
             sticky_min_priority: 5,
             sticky_scenario: "reminder".to_string(),
+            archive_retention_days: 30,
+            max_archive_mb: 500,
         }
     }
 }
@@ -192,6 +364,8 @@ pub struct ConnectionConfig {
     pub retry_max_attempts: u32,
     /// Interval between HTTP polls when `transport = "poll"`, in seconds.
     pub poll_interval_secs: u64,
+    /// Pass `?since=<last_id>` on connect/reconnect to catch up missed offline messages.
+    pub catch_up: bool,
 }
 
 impl Default for ConnectionConfig {
@@ -202,6 +376,7 @@ impl Default for ConnectionConfig {
             retry_max_secs: 120,
             retry_max_attempts: 0,
             poll_interval_secs: 15,
+            catch_up: true,
         }
     }
 }
@@ -400,6 +575,10 @@ pub fn history_path() -> PathBuf {
     appdata_dir().join("history.json")
 }
 
+pub fn cursors_path() -> PathBuf {
+    appdata_dir().join("cursors.json")
+}
+
 pub fn log_dir() -> PathBuf {
     localappdata_dir().join("logs")
 }
@@ -436,5 +615,55 @@ pub fn ensure_data_dirs(config: &Config) {
                 )
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_sources_and_topic_rules_resolve_correctly() {
+        let mut cfg = Config::default();
+        cfg.topics = vec!["alerts".into()];
+        cfg.sources.push(SubscriptionSource {
+            name: "work".into(),
+            enabled: true,
+            base_url: "https://ntfy.example.com/".into(),
+            topics: vec!["alerts".into(), "deploys".into()],
+            ..Default::default()
+        });
+        cfg.sources.push(SubscriptionSource {
+            name: "disabled".into(),
+            enabled: false,
+            base_url: "https://off.example.com".into(),
+            topics: vec!["x".into()],
+            ..Default::default()
+        });
+        cfg.topic_rules.push(TopicRule {
+            topic: "alerts".into(),
+            muted: true,
+            ..Default::default()
+        });
+        cfg.topic_rules.push(TopicRule {
+            topic: "work/alerts".into(),
+            muted: false,
+            min_priority: 4,
+            ..Default::default()
+        });
+
+        let sources = cfg.effective_sources();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].base_url, "https://ntfy.sh");
+        assert_eq!(sources[1].base_url, "https://ntfy.example.com");
+        assert_eq!(cfg.total_topic_count(), 3);
+
+        // Primary falls back to unscoped "alerts".
+        let r_primary = cfg.topic_rule("", "alerts").expect("primary rule");
+        assert!(r_primary.muted);
+        // Scoped "work/alerts" wins over unscoped "alerts".
+        let r_work = cfg.topic_rule("work", "alerts").expect("work rule");
+        assert!(!r_work.muted);
+        assert_eq!(r_work.min_priority, 4);
     }
 }

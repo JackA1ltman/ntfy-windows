@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Offline message catch-up (`connection.catch_up`, default `true`): persist per-source
+  message cursors (`%APPDATA%\ntfy-windows\cursors.json`) and pass `?since=<last_id>` on
+  connect/reconnect across JSON, SSE, WebSocket, and poll transports, with bounded
+  `message.id` deduplication to prevent duplicate toasts.
+- Toast `http` action buttons: clicking an ntfy `http` action button on a Windows toast now
+  executes the configured HTTP request (`method`, `url`, `headers`, `body`) in the background
+  via WinRT `ToastNotification::Activated`.
+- Multi-server subscription sources (`sources`) and per-topic notification rules
+  (`topic_rules`: mute, history-only, min priority override, sticky threshold override, and
+  custom icon), both editable in the GUI Topics tab.
+- Automatic archive retention pruning for `images/` and `files/`: delete files older than
+  `notification.archive_retention_days` (default `30`, `0` = unlimited) and evict oldest
+  files when total size exceeds `notification.max_archive_mb` (default `500` MB, `0` =
+  unlimited).
+- Duplicate launch prompt & headless tray hint: `--no-gui` tray menu displays a silent-mode
+  reminder, and launching the GUI while an instance is already running opens a native dialog
+  asking whether to open the GUI (waking or switching from `--no-gui`) or keep running
+  silently in the background.
 - `--mem-debug`: log process working set / commit size and the in-memory history / log
   buffer sizes every 10 s (useful to tell GUI memory apart from buffer growth).
 - Log files are now pruned to the most recent `logging.max_log_files` (default 30; `0` =

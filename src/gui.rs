@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::config::{AuthMethod, Config, Transport};
+use crate::config::{AuthMethod, Config, SubscriptionSource, TopicRule, Transport};
 use crate::state::{Command, ConnectionStatus, SharedState};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -38,6 +38,9 @@ pub struct GuiApp {
     applied_font_path: String,
     tab: Tab,
     new_topic: String,
+    /// Raw comma-separated editing buffers for `draft.sources[i].topics`, kept
+    /// separate so typing `, ` does not get stripped mid-keystroke.
+    source_topics_input: Vec<String>,
     history_search: String,
     history_topic: Option<String>,
     toast: Option<(String, Instant)>,
@@ -131,6 +134,14 @@ impl GuiApp {
                 }
             });
         }
+        {
+            let ctx = cc.egui_ctx.clone();
+            let force = force_hide.clone();
+            state.set_show_window(move || {
+                force.store(false, Ordering::SeqCst);
+                show_window_native(hwnd, &ctx);
+            });
+        }
         if hide {
             hide_window_native(hwnd);
             spawn_hide_watchdog(hwnd, force_hide.clone());
@@ -147,6 +158,12 @@ impl GuiApp {
             );
         }
 
+        let source_topics_input = draft
+            .sources
+            .iter()
+            .map(|s| s.topics.join(", "))
+            .collect();
+
         Self {
             state,
             cmd_tx,
@@ -155,6 +172,7 @@ impl GuiApp {
             applied_font_path,
             tab: Tab::Dashboard,
             new_topic: String::new(),
+            source_topics_input,
             history_search: String::new(),
             history_topic: None,
             toast: None,
@@ -174,6 +192,11 @@ impl GuiApp {
     }
 
     fn save(&mut self) {
+        for (idx, src) in self.draft.sources.iter_mut().enumerate() {
+            if let Some(raw) = self.source_topics_input.get(idx) {
+                src.topics = parse_topics_csv(raw);
+            }
+        }
         if let Err(e) = self.draft.save() {
             let err = format!("{e:#}");
             let message = crate::i18n::tr_args("保存配置失败: {err}", &[("err", err.as_str())]);
@@ -461,16 +484,17 @@ impl GuiApp {
     }
 
     fn dashboard(&mut self, ui: &mut egui::Ui) {
-        let (status, detail, since, stats, topic_count, last_error, hist_len) = {
+        let (status, detail, since, stats, topic_count, last_error, hist_len, source_statuses) = {
             let s = self.state.lock();
             (
                 s.status,
                 s.status_detail.clone(),
                 s.connected_since,
                 s.stats.clone(),
-                s.config.topics.len(),
+                s.config.total_topic_count(),
                 s.last_error.clone(),
                 s.history.len(),
+                s.source_statuses.clone(),
             )
         };
 
@@ -568,13 +592,50 @@ impl GuiApp {
         });
 
         ui.add_space(12.0);
+        if source_statuses.len() > 1 {
+            ui.heading(crate::i18n::tr("订阅源状态"));
+            for src in &source_statuses {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        status_color(src.status),
+                        format!("● {}", crate::i18n::tr(src.status.label())),
+                    );
+                    ui.label(egui::RichText::new(src.label.as_str()).strong());
+                    ui.weak(src.detail.as_str());
+                });
+            }
+            ui.add_space(8.0);
+        }
+
         ui.heading(crate::i18n::tr("当前订阅"));
-        let topics = self.state.lock().config.topics.clone();
-        if topics.is_empty() {
+        let (topics, extra_sources) = {
+            let s = self.state.lock();
+            (s.config.topics.clone(), s.config.sources.clone())
+        };
+        let has_extra = extra_sources
+            .iter()
+            .any(|s| s.enabled && s.topics.iter().any(|t| !t.trim().is_empty()));
+        if topics.is_empty() && !has_extra {
             ui.weak(crate::i18n::tr("尚未订阅任何主题，请到“订阅主题”页面添加。"));
         } else {
             for topic in topics {
                 ui.label(format!("• {topic}"));
+            }
+            for src in extra_sources.iter().filter(|s| s.enabled) {
+                let list: Vec<&str> = src
+                    .topics
+                    .iter()
+                    .map(|t| t.trim())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                if !list.is_empty() {
+                    let name = if src.name.trim().is_empty() {
+                        src.base_url.as_str()
+                    } else {
+                        src.name.trim()
+                    };
+                    ui.label(format!("• [{name}] {}", list.join(", ")));
+                }
             }
         }
     }
@@ -601,6 +662,8 @@ impl GuiApp {
 
         ui.add_space(8.0);
         let mut remove: Option<usize> = None;
+        let mut remove_source: Option<usize> = None;
+        let mut remove_rule: Option<usize> = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -621,11 +684,186 @@ impl GuiApp {
                 if self.draft.topics.is_empty() {
                     ui.weak(crate::i18n::tr("还没有主题。"));
                 }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.collapsing(crate::i18n::tr("额外订阅源（多服务器）"), |ui| {
+                    ui.weak(crate::i18n::tr(
+                        "可额外添加其他 ntfy 服务器（如同时订阅自建私有服与公开 ntfy.sh），修改后点击“保存并应用”生效。",
+                    ));
+                    if ui.button(crate::i18n::tr("添加订阅源")).clicked() {
+                        self.draft.sources.push(SubscriptionSource {
+                            name: format!("server-{}", self.draft.sources.len() + 1),
+                            ..Default::default()
+                        });
+                        self.source_topics_input.push(String::new());
+                    }
+                    if self.source_topics_input.len() < self.draft.sources.len() {
+                        for i in self.source_topics_input.len()..self.draft.sources.len() {
+                            self.source_topics_input
+                                .push(self.draft.sources[i].topics.join(", "));
+                        }
+                    }
+                    ui.add_space(6.0);
+                    for (idx, src) in self.draft.sources.iter_mut().enumerate() {
+                        let raw_csv = &mut self.source_topics_input[idx];
+                        ui.push_id(("source", idx), |ui| {
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut src.enabled, crate::i18n::tr("启用"));
+                                    ui.label(crate::i18n::tr("名称:"));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut src.name)
+                                            .desired_width(140.0),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .small_button(format!(
+                                                    "❌ {}",
+                                                    crate::i18n::tr("移除")
+                                                ))
+                                                .clicked()
+                                            {
+                                                remove_source = Some(idx);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(crate::i18n::tr("服务器地址:"));
+                                    ui.text_edit_singleline(&mut src.base_url);
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(crate::i18n::tr("主题列表（逗号分隔）:"));
+                                    if ui.text_edit_singleline(raw_csv).changed() {
+                                        src.topics = parse_topics_csv(raw_csv);
+                                    }
+                                });
+                                ui.checkbox(
+                                    &mut src.insecure_tls,
+                                    crate::i18n::tr("跳过 TLS 证书校验（不安全）"),
+                                );
+                                egui::ComboBox::from_id_source(("src_auth", idx))
+                                    .selected_text(crate::i18n::tr(auth_label(src.auth.method)))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut src.auth.method,
+                                            AuthMethod::None,
+                                            crate::i18n::tr("无"),
+                                        );
+                                        ui.selectable_value(
+                                            &mut src.auth.method,
+                                            AuthMethod::Basic,
+                                            crate::i18n::tr("账户密码 (Basic)"),
+                                        );
+                                        ui.selectable_value(
+                                            &mut src.auth.method,
+                                            AuthMethod::Token,
+                                            crate::i18n::tr("令牌 (Bearer)"),
+                                        );
+                                    });
+                                match src.auth.method {
+                                    AuthMethod::Basic => {
+                                        ui.horizontal(|ui| {
+                                            ui.label(crate::i18n::tr("用户名:"));
+                                            ui.text_edit_singleline(&mut src.auth.username);
+                                            ui.label(crate::i18n::tr("密码:"));
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut src.auth.password)
+                                                    .password(true),
+                                            );
+                                        });
+                                    }
+                                    AuthMethod::Token => {
+                                        ui.horizontal(|ui| {
+                                            ui.label(crate::i18n::tr("令牌:"));
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut src.auth.token)
+                                                    .password(true)
+                                                    .desired_width(280.0),
+                                            );
+                                        });
+                                    }
+                                    AuthMethod::None => {}
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.collapsing(crate::i18n::tr("分主题通知策略"), |ui| {
+                    ui.weak(crate::i18n::tr(
+                        "为单个主题覆盖静音、仅记录历史、优先级或图标；多服务器时可写成“订阅源名/主题名”。",
+                    ));
+                    if ui.button(crate::i18n::tr("添加主题策略")).clicked() {
+                        self.draft.topic_rules.push(TopicRule::default());
+                    }
+                    ui.add_space(6.0);
+                    for (idx, rule) in self.draft.topic_rules.iter_mut().enumerate() {
+                        ui.push_id(("rule", idx), |ui| {
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(crate::i18n::tr("主题:"));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut rule.topic)
+                                            .desired_width(180.0),
+                                    );
+                                    ui.checkbox(&mut rule.muted, crate::i18n::tr("静音"));
+                                    ui.checkbox(
+                                        &mut rule.history_only,
+                                        crate::i18n::tr("仅记录历史（不弹窗）"),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .small_button(format!(
+                                                    "❌ {}",
+                                                    crate::i18n::tr("移除")
+                                                ))
+                                                .clicked()
+                                            {
+                                                remove_rule = Some(idx);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add(
+                                    egui::Slider::new(&mut rule.min_priority, 0..=5)
+                                        .text(crate::i18n::tr("最低优先级（0 = 继承全局）")),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut rule.sticky_min_priority, -1..=5).text(
+                                        crate::i18n::tr("常驻最低优先级（-1 = 继承，0 = 关闭）"),
+                                    ),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label(crate::i18n::tr("独立图标路径:"));
+                                    ui.text_edit_singleline(&mut rule.app_icon);
+                                });
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
             });
         if let Some(index) = remove {
             self.draft.topics.remove(index);
             let message = crate::i18n::tr("已移除主题，点击“保存并应用”生效");
             self.toast(message);
+        }
+        if let Some(index) = remove_source {
+            self.draft.sources.remove(index);
+            if index < self.source_topics_input.len() {
+                self.source_topics_input.remove(index);
+            }
+        }
+        if let Some(index) = remove_rule {
+            self.draft.topic_rules.remove(index);
         }
     }
 
@@ -692,6 +930,10 @@ impl GuiApp {
                     ui.add(
                         egui::Slider::new(&mut self.draft.connection.retry_max_attempts, 0..=100)
                             .text(crate::i18n::tr("最大重试次数（0 = 无限）")),
+                    );
+                    ui.checkbox(
+                        &mut self.draft.connection.catch_up,
+                        crate::i18n::tr("断线/启动时补收离线消息（?since=）"),
                     );
                 });
 
@@ -830,6 +1072,18 @@ impl GuiApp {
                     ui.add(
                         egui::Slider::new(&mut self.draft.notification.max_file_mb, 1..=200)
                             .text(crate::i18n::tr("最大文件大小 (MB)")),
+                    );
+                    ui.separator();
+                    ui.add(
+                        egui::Slider::new(
+                            &mut self.draft.notification.archive_retention_days,
+                            0..=365,
+                        )
+                        .text(crate::i18n::tr("图片/文件归档保留天数（0 = 不限制）")),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.draft.notification.max_archive_mb, 0..=5000)
+                            .text(crate::i18n::tr("图片/文件归档容量上限 MB（0 = 不限制）")),
                     );
                 });
 
@@ -982,6 +1236,9 @@ impl GuiApp {
                                 format!("P{}", entry.priority()),
                             );
                             ui.label(egui::RichText::new(entry.topic()).strong());
+                            if !entry.source.is_empty() {
+                                ui.weak(format!("[{}]", entry.source));
+                            }
                             ui.weak(entry.received_at.format("%Y-%m-%d %H:%M:%S").to_string());
                         });
                         let title = entry.title();
@@ -1148,6 +1405,7 @@ impl GuiApp {
         }
         self.quit = true;
         self.state.save_history();
+        self.state.save_cursors();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(1500));
@@ -1204,6 +1462,7 @@ fn install_tray_handlers(
                 let _ = cmd_tx.send(Command::TestNotification);
             } else if event.id == ids.quit {
                 state.save_history();
+                state.save_cursors();
                 std::process::exit(0);
             }
         },
@@ -1612,6 +1871,13 @@ fn map_file_readonly(path: &std::path::Path) -> std::io::Result<&'static [u8]> {
 fn map_file_readonly(path: &std::path::Path) -> std::io::Result<&'static [u8]> {
     let data = std::fs::read(path)?;
     Ok(Box::leak(data.into_boxed_slice()))
+}
+
+fn parse_topics_csv(csv: &str) -> Vec<String> {
+    csv.split([',', '，'])
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {

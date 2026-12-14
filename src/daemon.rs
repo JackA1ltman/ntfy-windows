@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
@@ -12,11 +12,13 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::config::{Config, Transport};
+use crate::config::{Config, EffectiveSource, Transport};
 use crate::models::NtfyMessage;
 use crate::ntfy_client::NtfyClient;
 use crate::state::{Command, ConnectionStatus, HistoryEntry, SharedState};
-use crate::windows_notifier::{ToastAction, ToastContent, WindowsNotifier};
+use crate::windows_notifier::{
+    HttpActionSpec, ToastAction, ToastActionKind, ToastContent, WindowsNotifier,
+};
 
 /// Upper bound on the decoded image dimensions. The image is downscaled to
 /// 512 px anyway, so a larger source is unnecessary; this stops a small but
@@ -27,6 +29,7 @@ pub struct Daemon {
     pub state: SharedState,
     pub notifier: Arc<WindowsNotifier>,
     pub cmd_rx: mpsc::UnboundedReceiver<Command>,
+    pub http_action_rx: mpsc::UnboundedReceiver<HttpActionSpec>,
     pub cancel: CancellationToken,
 }
 
@@ -34,84 +37,142 @@ impl Daemon {
     pub async fn run(mut self) {
         let mut config = Arc::new(self.state.lock().config.clone());
 
+        // Periodic + startup archive retention pruning.
+        spawn_archive_pruner(config.clone());
+        let mut prune_ticker = tokio::time::interval(Duration::from_secs(6 * 3600));
+        prune_ticker.tick().await; // consume immediate tick
+
         'outer: loop {
             let cancel = self.cancel.child_token();
+            let sources = config.effective_sources();
+            let primary_http = build_http_client(config.server.insecure_tls);
 
-            let client = match NtfyClient::new(&config) {
-                Ok(client) => client,
-                Err(e) => {
-                    let err = format!("{e:#}");
-                    error!(
-                        "{}",
-                        crate::i18n::tr_args("创建 ntfy 客户端失败: {err}", &[("err", err.as_str())])
-                    );
-                    let err = format!("{e:#}");
-                    self.state.set_status(
-                        ConnectionStatus::Error,
-                        crate::i18n::tr_args("客户端错误: {err}", &[("err", err.as_str())]),
-                    );
-                    self.state.set_error(format!("{e:#}"));
-                    tokio::select! {
-                        _ = self.cancel.cancelled() => break 'outer,
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => continue 'outer,
+            self.state.reset_sources(
+                sources
+                    .iter()
+                    .map(|s| {
+                        let label = if s.name.is_empty() {
+                            s.base_url.clone()
+                        } else {
+                            format!("{} ({})", s.name, s.base_url)
+                        };
+                        (s.cursor_key.clone(), label)
+                    })
+                    .collect(),
+            );
+
+            let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(sources.len());
+            for source in sources {
+                let label = if source.name.is_empty() {
+                    source.base_url.clone()
+                } else {
+                    format!("{} ({})", source.name, source.base_url)
+                };
+                let client = match NtfyClient::from_source(&source) {
+                    Ok(client) => client,
+                    Err(e) => {
+                        let err = format!("{e:#}");
+                        error!(
+                            "{}",
+                            crate::i18n::tr_args(
+                                "创建 ntfy 客户端失败: {err}",
+                                &[("err", err.as_str())]
+                            )
+                        );
+                        self.state.set_source_status(
+                            &source.cursor_key,
+                            &label,
+                            ConnectionStatus::Error,
+                            crate::i18n::tr_args("客户端错误: {err}", &[("err", err.as_str())]),
+                        );
+                        self.state.set_error(err);
+                        continue;
                     }
-                }
-            };
-
-            let state = self.state.clone();
-            let notifier = self.notifier.clone();
-            let http = client.http().clone();
-            let stream_http = http.clone();
-            let topics = config.topics.clone();
-            let cfg = config.clone();
-            let stream_cancel = cancel.clone();
-
-            let task = tokio::spawn(async move {
-                stream_loop(state, notifier, client, cfg, topics, stream_cancel, stream_http).await;
-            });
+                };
+                let state = self.state.clone();
+                let notifier = self.notifier.clone();
+                let stream_http = client.http().clone();
+                let cfg = config.clone();
+                let stream_cancel = cancel.clone();
+                tasks.push(tokio::spawn(async move {
+                    stream_loop(
+                        state,
+                        notifier,
+                        client,
+                        cfg,
+                        source,
+                        label,
+                        stream_cancel,
+                        stream_http,
+                    )
+                    .await;
+                }));
+            }
 
             loop {
                 tokio::select! {
                     _ = self.cancel.cancelled() => {
                         info!("{}", crate::i18n::tr("守护进程退出"));
                         cancel.cancel();
-                        task.abort();
-                        let _ = task.await;
+                        abort_tasks(tasks).await;
                         break 'outer;
+                    }
+                    _ = prune_ticker.tick() => {
+                        spawn_archive_pruner(config.clone());
+                    }
+                    Some(spec) = self.http_action_rx.recv() => {
+                        let state = self.state.clone();
+                        let http = if spec.insecure_tls == config.server.insecure_tls {
+                            primary_http.clone()
+                        } else {
+                            build_http_client(spec.insecure_tls)
+                        };
+                        tokio::spawn(async move {
+                            execute_http_action(state, http, spec).await;
+                        });
                     }
                     maybe = self.cmd_rx.recv() => {
                         match maybe {
                             Some(Command::Reconnect) => {
                                 info!("{}", crate::i18n::tr("收到手动重连请求"));
                                 cancel.cancel();
-                                task.abort();
-                                let _ = task.await;
+                                abort_tasks(tasks).await;
                                 continue 'outer;
                             }
                             Some(Command::UpdateConfig(new_config)) => {
                                 info!("{}", crate::i18n::tr("配置已更新，正在重新连接"));
                                 config = Arc::from(new_config);
                                 self.state.lock().config = (*config).clone();
+                                spawn_archive_pruner(config.clone());
                                 cancel.cancel();
-                                task.abort();
-                                let _ = task.await;
+                                abort_tasks(tasks).await;
                                 continue 'outer;
                             }
                             Some(Command::TestNotification) => {
                                 let message = test_message(&config);
                                 let state = self.state.clone();
                                 let notifier = self.notifier.clone();
-                                let http = http.clone();
+                                let http = primary_http.clone();
                                 let cfg = config.clone();
                                 tokio::spawn(async move {
-                                    handle_message(state, notifier, &cfg, &http, message).await;
+                                    handle_message(
+                                        state,
+                                        notifier,
+                                        &cfg,
+                                        &http,
+                                        "",
+                                        "",
+                                        cfg.server.insecure_tls,
+                                        message,
+                                        false,
+                                    )
+                                    .await;
                                 });
                             }
                             Some(Command::Shutdown) | None => {
                                 info!("{}", crate::i18n::tr("收到退出指令"));
                                 cancel.cancel();
-                                task.abort();
-                                let _ = task.await;
+                                abort_tasks(tasks).await;
                                 break 'outer;
                             }
                         }
@@ -122,18 +183,125 @@ impl Daemon {
     }
 }
 
-/// Maintain a single stream with exponential backoff and automatic reconnection.
-///
-/// The backoff is only reset once the stream actually delivered data (a message
-/// or a keepalive). If a connection is accepted and then closed without any
-/// payload (for example by a proxy or a mis-configured server), the failure
-/// counter grows and the delay increases until `retry_max_attempts` is reached.
+async fn abort_tasks(tasks: Vec<tokio::task::JoinHandle<()>>) {
+    for t in &tasks {
+        t.abort();
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+}
+
+fn build_http_client(insecure_tls: bool) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(format!("ntfy-windows/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15));
+    if insecure_tls {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Execute a clicked Toast `http` action button in the background.
+async fn execute_http_action(
+    state: SharedState,
+    http: reqwest::Client,
+    spec: HttpActionSpec,
+) {
+    let method_str = if spec.method.trim().is_empty() {
+        "POST"
+    } else {
+        spec.method.trim()
+    };
+    let method = match reqwest::Method::from_bytes(method_str.to_ascii_uppercase().as_bytes()) {
+        Ok(m) => m,
+        Err(e) => {
+            let err = e.to_string();
+            warn!(
+                "{}",
+                crate::i18n::tr_args(
+                    "HTTP 动作「{label}」方法无效 ({method}): {err}",
+                    &[
+                        ("label", spec.label.as_str()),
+                        ("method", method_str),
+                        ("err", err.as_str()),
+                    ]
+                )
+            );
+            state.set_error(format!("http action {}: {err}", spec.label));
+            return;
+        }
+    };
+
+    let mut req = http
+        .request(method, &spec.url)
+        .timeout(Duration::from_secs(15));
+    for (k, v) in &spec.headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if let Some(body) = &spec.body {
+        req = req.body(body.clone());
+    }
+
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let status = resp.status().to_string();
+            info!(
+                "{}",
+                crate::i18n::tr_args(
+                    "HTTP 动作「{label}」已执行: {method} {url} ({status})",
+                    &[
+                        ("label", spec.label.as_str()),
+                        ("method", method_str),
+                        ("url", spec.url.as_str()),
+                        ("status", status.as_str()),
+                    ]
+                )
+            );
+        }
+        Ok(resp) => {
+            let status = resp.status().to_string();
+            warn!(
+                "{}",
+                crate::i18n::tr_args(
+                    "HTTP 动作「{label}」返回异常状态 {status}: {url}",
+                    &[
+                        ("label", spec.label.as_str()),
+                        ("status", status.as_str()),
+                        ("url", spec.url.as_str()),
+                    ]
+                )
+            );
+            state.set_error(format!("http action {}: HTTP {status}", spec.label));
+        }
+        Err(e) => {
+            let err = e.to_string();
+            warn!(
+                "{}",
+                crate::i18n::tr_args(
+                    "HTTP 动作「{label}」执行失败 {url}: {err}",
+                    &[
+                        ("label", spec.label.as_str()),
+                        ("url", spec.url.as_str()),
+                        ("err", err.as_str()),
+                    ]
+                )
+            );
+            state.set_error(format!("http action {}: {err}", spec.label));
+        }
+    }
+}
+
+/// Maintain a single source stream with exponential backoff, `?since=` catch-up
+/// and automatic reconnection.
+#[allow(clippy::too_many_arguments)]
 async fn stream_loop(
     state: SharedState,
     notifier: Arc<WindowsNotifier>,
     client: NtfyClient,
     config: Arc<Config>,
-    topics: Vec<String>,
+    source: EffectiveSource,
+    label: String,
     cancel: CancellationToken,
     http: reqwest::Client,
 ) {
@@ -147,6 +315,7 @@ async fn stream_loop(
     let max_attempts = config.connection.retry_max_attempts;
     let mut backoff = initial;
     let mut consecutive: u32 = 0;
+    let mut skip_since = false;
 
     // `auto` tries JSON stream, then SSE, then WebSocket, then polling.
     let mut transport = match config.connection.transport {
@@ -174,7 +343,8 @@ async fn stream_loop(
                 notifier.clone(),
                 &client,
                 config.clone(),
-                topics.clone(),
+                &source,
+                &label,
                 cancel.clone(),
                 http.clone(),
             )
@@ -182,8 +352,10 @@ async fn stream_loop(
             return;
         }
 
-        if topics.is_empty() {
-            state.set_status(
+        if source.topics.is_empty() {
+            state.set_source_status(
+                &source.cursor_key,
+                &label,
                 ConnectionStatus::Disconnected,
                 crate::i18n::tr("尚未配置订阅主题"),
             );
@@ -193,22 +365,37 @@ async fn stream_loop(
             }
         }
 
-        state.set_status(
+        state.set_source_status(
+            &source.cursor_key,
+            &label,
             ConnectionStatus::Connecting,
             crate::i18n::tr("正在连接 ntfy..."),
         );
 
+        let since = if config.connection.catch_up && !skip_since {
+            state.cursor_since(&source.cursor_key)
+        } else {
+            None
+        };
+
         let received = Arc::new(AtomicBool::new(false));
         let received_handler = received.clone();
         let open_state = state.clone();
+        let open_key = source.cursor_key.clone();
+        let open_label = label.clone();
 
         let msg_state = state.clone();
         let msg_notifier = notifier.clone();
         let msg_config = config.clone();
         let msg_http = http.clone();
+        let msg_source_key = source.cursor_key.clone();
+        let msg_source_name = source.name.clone();
+        let msg_insecure = source.insecure_tls;
 
         let on_open = move || {
-            open_state.set_status(
+            open_state.set_source_status(
+                &open_key,
+                &open_label,
                 ConnectionStatus::Connected,
                 crate::i18n::tr("已连接，等待通知"),
             );
@@ -223,16 +410,38 @@ async fn stream_loop(
             let notifier = msg_notifier.clone();
             let config = msg_config.clone();
             let http = msg_http.clone();
+            let source_key = msg_source_key.clone();
+            let source_name = msg_source_name.clone();
             async move {
-                handle_message(state, notifier, &config, &http, message).await;
+                handle_message(
+                    state,
+                    notifier,
+                    &config,
+                    &http,
+                    &source_key,
+                    &source_name,
+                    msg_insecure,
+                    message,
+                    true,
+                )
+                .await;
             }
         };
 
         let result = if transport == Transport::Ws {
-            client.run_ws(&topics, &cancel, on_open, handler).await
+            client
+                .run_ws(&source.topics, since.as_deref(), &cancel, on_open, handler)
+                .await
         } else {
             client
-                .run_stream(&topics, transport, &cancel, on_open, handler)
+                .run_stream(
+                    &source.topics,
+                    transport,
+                    since.as_deref(),
+                    &cancel,
+                    on_open,
+                    handler,
+                )
                 .await
         };
 
@@ -243,6 +452,7 @@ async fn stream_loop(
         let had_data = received.load(Ordering::SeqCst);
         if had_data {
             consecutive = 0;
+            skip_since = false;
             state.record_success();
         } else {
             consecutive = consecutive.saturating_add(1);
@@ -271,6 +481,9 @@ async fn stream_loop(
             Err(e) => {
                 let n = consecutive.to_string();
                 let err = format!("{e:#}");
+                if since.is_some() && err.contains("400") {
+                    skip_since = true;
+                }
                 error!(
                     "{}",
                     crate::i18n::tr_args(
@@ -307,7 +520,7 @@ async fn stream_loop(
                 &[("n", n.as_str())],
             );
             warn!("{msg}");
-            state.set_status(ConnectionStatus::Error, msg);
+            state.set_source_status(&source.cursor_key, &label, ConnectionStatus::Error, msg);
             return;
         }
 
@@ -319,9 +532,14 @@ async fn stream_loop(
         }
         let n = wait.as_secs().to_string();
         let c = consecutive.to_string();
-        state.set_status(
+        state.set_source_status(
+            &source.cursor_key,
+            &label,
             ConnectionStatus::Disconnected,
-            crate::i18n::tr_args("{n} 秒后重连（连续失败 {c} 次）", &[("n", n.as_str()), ("c", c.as_str())]),
+            crate::i18n::tr_args(
+                "{n} 秒后重连（连续失败 {c} 次）",
+                &[("n", n.as_str()), ("c", c.as_str())],
+            ),
         );
         let n = wait.as_secs().to_string();
         debug!(
@@ -337,24 +555,34 @@ async fn stream_loop(
 }
 
 /// Poll the server periodically. Used when streaming is not available.
+#[allow(clippy::too_many_arguments)]
 async fn poll_loop(
     state: SharedState,
     notifier: Arc<WindowsNotifier>,
     client: &NtfyClient,
     config: Arc<Config>,
-    topics: Vec<String>,
+    source: &EffectiveSource,
+    label: &str,
     cancel: CancellationToken,
     http: reqwest::Client,
 ) {
     let interval = Duration::from_secs(config.connection.poll_interval_secs.max(1));
-    let mut since = chrono::Utc::now().timestamp();
+    let mut since = if config.connection.catch_up {
+        state
+            .cursor_since(&source.cursor_key)
+            .unwrap_or_else(|| chrono::Utc::now().timestamp().to_string())
+    } else {
+        chrono::Utc::now().timestamp().to_string()
+    };
 
     loop {
         if cancel.is_cancelled() {
             break;
         }
-        if topics.is_empty() {
-            state.set_status(
+        if source.topics.is_empty() {
+            state.set_source_status(
+                &source.cursor_key,
+                label,
                 ConnectionStatus::Disconnected,
                 crate::i18n::tr("尚未配置订阅主题"),
             );
@@ -365,7 +593,9 @@ async fn poll_loop(
         }
 
         let interval_secs = interval.as_secs().to_string();
-        state.set_status(
+        state.set_source_status(
+            &source.cursor_key,
+            label,
             ConnectionStatus::Connecting,
             crate::i18n::tr_args(
                 "正在轮询 ntfy（每 {n} 秒）...",
@@ -377,25 +607,53 @@ async fn poll_loop(
         let nt = notifier.clone();
         let cfg = config.clone();
         let dl = http.clone();
+        let src_key = source.cursor_key.clone();
+        let src_name = source.name.clone();
+        let src_insecure = source.insecure_tls;
         let result = client
-            .poll(&topics, since, &cancel, move |message: NtfyMessage| {
+            .poll(&source.topics, &since, &cancel, move |message: NtfyMessage| {
                 let st = st.clone();
                 let nt = nt.clone();
                 let cfg = cfg.clone();
                 let dl = dl.clone();
+                let src_key = src_key.clone();
+                let src_name = src_name.clone();
                 async move {
-                    handle_message(st, nt, &cfg, &dl, message).await;
+                    handle_message(
+                        st,
+                        nt,
+                        &cfg,
+                        &dl,
+                        &src_key,
+                        &src_name,
+                        src_insecure,
+                        message,
+                        true,
+                    )
+                    .await;
                 }
             })
             .await;
 
         match result {
-            Ok(newest) => {
-                if newest > since {
-                    since = newest;
+            Ok((newest_id, newest_time)) => {
+                if let Some(id) = newest_id {
+                    since = id;
+                } else if newest_time > 0
+                    && since.parse::<i64>().map(|old| newest_time > old).unwrap_or(false)
+                {
+                    since = newest_time.to_string();
+                } else if let Some(ts) = state.cursor_timestamp(&source.cursor_key) {
+                    if let Some(cur) = state.cursor_since(&source.cursor_key) {
+                        since = cur;
+                    } else if ts > 0 {
+                        since = ts.to_string();
+                    }
                 }
                 state.record_success();
-                state.set_status(
+                state.set_source_status(
+                    &source.cursor_key,
+                    label,
                     ConnectionStatus::Connected,
                     crate::i18n::tr_args("轮询中（每 {n} 秒）", &[("n", interval_secs.as_str())]),
                 );
@@ -408,7 +666,9 @@ async fn poll_loop(
                 );
                 state.record_failure(format!("{e:#}"));
                 let err = e.to_string();
-                state.set_status(
+                state.set_source_status(
+                    &source.cursor_key,
+                    label,
                     ConnectionStatus::Error,
                     crate::i18n::tr_args("轮询出错: {err}", &[("err", err.as_str())]),
                 );
@@ -422,17 +682,32 @@ async fn poll_loop(
     }
 }
 
-/// Filter, persist and forward a single message.
+/// Filter, deduplicate, persist and forward a single message.
+#[allow(clippy::too_many_arguments)]
 async fn handle_message(
     state: SharedState,
     notifier: Arc<WindowsNotifier>,
     config: &Config,
     http: &reqwest::Client,
+    source_key: &str,
+    source_name: &str,
+    insecure_tls: bool,
     message: NtfyMessage,
+    track_cursor: bool,
 ) {
     if !message.is_message() || message.topic.is_empty() {
         return;
     }
+
+    if track_cursor && !source_key.is_empty() {
+        state.record_cursor(source_key, &message.id, message.time);
+    }
+
+    if !state.mark_seen(&message.id) {
+        debug!(id = %message.id, topic = %message.topic, "skipping duplicate ntfy message");
+        return;
+    }
+
     if config.notification.ignored().iter().any(|t| t == &message.topic) {
         debug!(
             "{}",
@@ -476,20 +751,40 @@ async fn handle_message(
         }
     }
 
+    if (saved_image.is_some() || saved_file.is_some())
+        && (n.archive_retention_days > 0 || n.max_archive_mb > 0)
+    {
+        spawn_archive_pruner(Arc::new(config.clone()));
+    }
+
     state.add_history(HistoryEntry::from_message(
         &message,
         saved_image.as_deref(),
         saved_file.as_deref(),
+        source_name,
     ));
 
-    if !n.enabled {
+    let rule = config.topic_rule(source_name, &message.topic);
+    if !n.enabled || rule.is_some_and(|r| r.history_only) {
         return;
     }
-    if message.priority() < n.min_priority {
+    let effective_min_priority = rule
+        .filter(|r| r.min_priority > 0)
+        .map(|r| r.min_priority)
+        .unwrap_or(n.min_priority);
+    if message.priority() < effective_min_priority {
         return;
     }
 
-    let content = build_toast(config, http, &message, saved_image).await;
+    let content = build_toast(
+        config,
+        http,
+        &message,
+        saved_image,
+        rule,
+        insecure_tls,
+    )
+    .await;
     match notifier.show(content) {
         Ok(()) => state.inc_shown(),
         Err(e) => {
@@ -510,15 +805,23 @@ async fn build_toast(
     http: &reqwest::Client,
     message: &NtfyMessage,
     hero_image: Option<PathBuf>,
+    rule: Option<&crate::config::TopicRule>,
+    insecure_tls: bool,
 ) -> ToastContent {
     let priority = message.priority();
     let n = &config.notification;
 
-    let silent = !n.sound || priority <= 1;
+    let muted_by_rule = rule.is_some_and(|r| r.muted);
+    let silent = !n.sound || muted_by_rule || priority <= 1;
+    let effective_sticky = rule
+        .filter(|r| r.sticky_min_priority >= 0)
+        .map(|r| r.sticky_min_priority)
+        .unwrap_or(n.sticky_min_priority);
+
     // Sticky scenarios keep the toast on screen until the user handles it.
     // `alarm` additionally loops the sound, so fall back to `reminder` when
     // notifications are silent.
-    let scenario = if n.sticky_min_priority >= 1 && priority >= n.sticky_min_priority {
+    let scenario = if effective_sticky >= 1 && priority >= effective_sticky {
         let requested = n.sticky_scenario.trim().to_ascii_lowercase();
         if requested == "alarm" && !silent {
             Some("alarm".to_string())
@@ -595,10 +898,16 @@ async fn build_toast(
             }
         }
     }
-    if content.app_logo.is_none() && !n.app_icon.is_empty() {
-        let path = PathBuf::from(&n.app_icon);
-        if path.exists() {
-            content.app_logo = Some(path);
+    if content.app_logo.is_none() {
+        let fallback_icon = rule
+            .map(|r| r.app_icon.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| n.app_icon.trim());
+        if !fallback_icon.is_empty() {
+            let path = PathBuf::from(fallback_icon);
+            if path.exists() {
+                content.app_logo = Some(path);
+            }
         }
     }
 
@@ -609,25 +918,177 @@ async fn build_toast(
     }
 
     for action in &message.actions {
-        // Windows has no equivalent for Android broadcast intents, so only
-        // `view` actions (open a URL) are forwarded.
-        if action.action == "view" {
-            if let Some(url) = action.url.as_deref() {
-                if !url.is_empty() {
-                    content.actions.push(ToastAction {
-                        label: if action.label.is_empty() {
-                            crate::i18n::tr("打开").to_string()
-                        } else {
-                            action.label.clone()
-                        },
+        let Some(url) = action.url.as_deref().filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let label = if action.label.is_empty() {
+            crate::i18n::tr("打开").to_string()
+        } else {
+            action.label.clone()
+        };
+        match action.action.as_str() {
+            "view" => {
+                content.actions.push(ToastAction {
+                    label,
+                    kind: ToastActionKind::View {
                         url: url.to_string(),
-                    });
+                    },
+                });
+            }
+            "http" => {
+                let mut headers = Vec::new();
+                if let Some(obj) = action.headers.as_ref().and_then(|v| v.as_object()) {
+                    for (k, v) in obj {
+                        let val = match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        headers.push((k.clone(), val));
+                    }
                 }
+                let method = action
+                    .method
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("POST")
+                    .to_string();
+                content.actions.push(ToastAction {
+                    label: label.clone(),
+                    kind: ToastActionKind::Http(HttpActionSpec {
+                        label,
+                        method,
+                        url: url.to_string(),
+                        headers,
+                        body: action.body.clone(),
+                        insecure_tls,
+                    }),
+                });
+            }
+            _ => {
+                // `broadcast` is Android-only and ignored on Windows.
             }
         }
     }
 
     content
+}
+
+/// Spawn archive cleanup on a blocking thread so it never stalls the async runtime.
+fn spawn_archive_pruner(config: Arc<Config>) {
+    let days = config.notification.archive_retention_days;
+    let max_mb = config.notification.max_archive_mb;
+    if days == 0 && max_mb == 0 {
+        return;
+    }
+    let image_dir = config.notification.image_dir_path();
+    let files_dir = config.notification.files_dir_path();
+    tokio::task::spawn_blocking(move || {
+        let (removed, freed_bytes) = prune_archives(&image_dir, &files_dir, days, max_mb);
+        if removed > 0 {
+            let count = removed.to_string();
+            let mb = format!("{:.2}", freed_bytes as f64 / (1024.0 * 1024.0));
+            info!(
+                "{}",
+                crate::i18n::tr_args(
+                    "已自动清理过期/超限归档文件 {count} 个（释放 {mb} MB）",
+                    &[("count", count.as_str()), ("mb", mb.as_str())]
+                )
+            );
+        }
+    });
+}
+
+/// Delete archived images/files that exceed `retention_days` (age) or
+/// `max_archive_mb` (total combined size, oldest-first).
+///
+/// Only top-level files inside `image_dir` and `files_dir` are pruned so the
+/// cached `images/icons/` subdirectory stays intact (icons are only pruned by
+/// age at `2 * retention_days` when age pruning is enabled).
+pub fn prune_archives(
+    image_dir: &Path,
+    files_dir: &Path,
+    retention_days: u32,
+    max_archive_mb: u64,
+) -> (usize, u64) {
+    let now = SystemTime::now();
+    let max_age = if retention_days > 0 {
+        Some(Duration::from_secs(u64::from(retention_days) * 86_400))
+    } else {
+        None
+    };
+
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    let mut kept: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+
+    for dir in [image_dir, files_dir] {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let size = meta.len();
+            let modified = meta.modified().unwrap_or(now);
+            if let Some(limit) = max_age {
+                if now.duration_since(modified).unwrap_or_default() > limit {
+                    if std::fs::remove_file(&path).is_ok() {
+                        removed += 1;
+                        freed = freed.saturating_add(size);
+                    }
+                    continue;
+                }
+            }
+            kept.push((path, size, modified));
+        }
+    }
+
+    // Prune stale cached toast icons older than 2x retention_days (min 60 days).
+    if retention_days > 0 {
+        let icon_max_age = Duration::from_secs(u64::from(retention_days.max(30)) * 2 * 86_400);
+        if let Ok(entries) = std::fs::read_dir(image_dir.join("icons")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        let modified = meta.modified().unwrap_or(now);
+                        if now.duration_since(modified).unwrap_or_default() > icon_max_age
+                            && std::fs::remove_file(&path).is_ok()
+                        {
+                            removed += 1;
+                            freed = freed.saturating_add(meta.len());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if max_archive_mb > 0 {
+        let budget = max_archive_mb.saturating_mul(1024 * 1024);
+        let mut total: u64 = kept.iter().map(|(_, sz, _)| *sz).sum();
+        if total > budget {
+            kept.sort_by_key(|(_, _, mtime)| *mtime);
+            for (path, size, _) in kept {
+                if total <= budget {
+                    break;
+                }
+                if std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                    freed = freed.saturating_add(size);
+                    total = total.saturating_sub(size);
+                }
+            }
+        }
+    }
+
+    (removed, freed)
 }
 
 /// Download an image, normalise it and write it into `dir` using `name_stem`
@@ -1240,5 +1701,36 @@ mod tests {
         let (out, ext) = transcode_image(gif).expect("WIC GIF transcode should succeed");
         assert!(matches!(ext, "png" | "jpg"));
         assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn prune_archives_enforces_size_limit_and_keeps_icons() {
+        let base = std::env::temp_dir().join(format!(
+            "ntfy_prune_test_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let img_dir = base.join("images");
+        let icon_dir = img_dir.join("icons");
+        let files_dir = base.join("files");
+        std::fs::create_dir_all(&icon_dir).unwrap();
+        std::fs::create_dir_all(&files_dir).unwrap();
+
+        // Create two 700 KB files (> 1 MB combined) + one icon file.
+        let p1 = img_dir.join("old.jpg");
+        std::fs::write(&p1, vec![1u8; 700 * 1024]).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let p2 = files_dir.join("new.bin");
+        std::fs::write(&p2, vec![2u8; 700 * 1024]).unwrap();
+        let icon = icon_dir.join("icon-test.png");
+        std::fs::write(&icon, vec![3u8; 1024]).unwrap();
+
+        let (removed, freed) = prune_archives(&img_dir, &files_dir, 0, 1);
+        assert_eq!(removed, 1);
+        assert_eq!(freed, 700 * 1024);
+        assert!(!p1.exists(), "oldest file should be pruned first");
+        assert!(p2.exists(), "newest file should stay within 1 MB budget");
+        assert!(icon.exists(), "cached icons should not be evicted by size cap");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

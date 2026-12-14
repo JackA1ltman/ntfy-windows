@@ -6,16 +6,38 @@
 //! initialized as an MTA. The async part of the application only builds an XML
 //! payload and pushes it into a channel.
 
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use tokio::sync::mpsc;
 
+/// An HTTP request bound to a toast action button (`action == "http"`).
+#[derive(Debug, Clone)]
+pub struct HttpActionSpec {
+    pub label: String,
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+    pub insecure_tls: bool,
+}
+
+/// Action behavior attached to a toast button.
+#[derive(Debug, Clone)]
+pub enum ToastActionKind {
+    /// Open a URL with the OS protocol handler (`activationType="protocol"`).
+    View { url: String },
+    /// Execute an HTTP request in-process when the button is clicked.
+    Http(HttpActionSpec),
+}
+
 /// A button shown on the toast.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ToastAction {
     pub label: String,
-    pub url: String,
+    pub kind: ToastActionKind,
 }
 
 /// Everything required to render one toast notification.
@@ -40,18 +62,63 @@ pub struct ToastContent {
 /// grow memory without bound; excess notifications are dropped and logged.
 const TOAST_QUEUE_CAPACITY: usize = 64;
 
+/// Maximum number of HTTP action specs kept in memory for interactive clicks.
+const MAX_PENDING_HTTP_ACTIONS: usize = 128;
+
+/// Maximum number of interactive `ToastNotification` COM handles retained on
+/// the notifier thread so Action Center clicks still fire `Activated`.
+#[cfg(windows)]
+const MAX_RETAINED_TOASTS: usize = 32;
+
+#[derive(Default)]
+struct PendingHttpActions {
+    next_id: u64,
+    specs: HashMap<String, HttpActionSpec>,
+    order: VecDeque<String>,
+}
+
+impl PendingHttpActions {
+    fn insert(&mut self, spec: HttpActionSpec) -> String {
+        self.next_id = self.next_id.wrapping_add(1);
+        let key = format!("http:{}", self.next_id);
+        self.specs.insert(key.clone(), spec);
+        self.order.push_back(key.clone());
+        while self.order.len() > MAX_PENDING_HTTP_ACTIONS {
+            if let Some(old) = self.order.pop_front() {
+                self.specs.remove(&old);
+            }
+        }
+        key
+    }
+
+    fn get(&self, key: &str) -> Option<HttpActionSpec> {
+        self.specs.get(key).cloned()
+    }
+}
+
+struct QueuedToast {
+    xml: String,
+    has_http_actions: bool,
+}
+
 /// Handle used to submit notifications. Cheap to clone and `Send + Sync`.
 pub struct WindowsNotifier {
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<QueuedToast>,
+    pending_http: Arc<Mutex<PendingHttpActions>>,
 }
 
 impl WindowsNotifier {
-    pub fn new(app_id: &str) -> Self {
-        let (tx, mut rx) = mpsc::channel::<String>(TOAST_QUEUE_CAPACITY);
+    pub fn new(app_id: &str, http_action_tx: mpsc::UnboundedSender<HttpActionSpec>) -> Self {
+        let (tx, mut rx) = mpsc::channel::<QueuedToast>(TOAST_QUEUE_CAPACITY);
+        let pending_http = Arc::new(Mutex::new(PendingHttpActions::default()));
+        let thread_pending = pending_http.clone();
         let app_id = app_id.to_string();
         std::thread::Builder::new()
             .name("ntfy-toast".to_string())
             .spawn(move || {
+                #[cfg(windows)]
+                let mut retained: VecDeque<windows::UI::Notifications::ToastNotification> =
+                    VecDeque::new();
                 #[cfg(windows)]
                 {
                     // SAFETY: we are on a dedicated thread; CoInitializeEx is safe
@@ -61,8 +128,22 @@ impl WindowsNotifier {
                         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                     }
                 }
-                while let Some(xml) = rx.blocking_recv() {
-                    if let Err(e) = show_toast(&app_id, &xml) {
+                while let Some(item) = rx.blocking_recv() {
+                    #[cfg(windows)]
+                    let result = show_toast(
+                        &app_id,
+                        &item.xml,
+                        item.has_http_actions,
+                        &thread_pending,
+                        &http_action_tx,
+                        &mut retained,
+                    );
+                    #[cfg(not(windows))]
+                    let result = {
+                        let _ = (&item, &thread_pending, &http_action_tx);
+                        show_toast(&app_id, &item.xml)
+                    };
+                    if let Err(e) = result {
                         let err = format!("{e:#}");
                         tracing::warn!(
                             "{}",
@@ -75,7 +156,7 @@ impl WindowsNotifier {
                 }
             })
             .expect("无法启动通知线程");
-        Self { tx }
+        Self { tx, pending_http }
     }
 
     /// Build the toast XML and enqueue it for the notification thread.
@@ -83,8 +164,14 @@ impl WindowsNotifier {
     /// The queue is bounded: when it is full the notification is dropped so a
     /// burst cannot grow memory without bound.
     pub fn show(&self, content: ToastContent) -> Result<()> {
-        let xml = build_xml(&content);
-        match self.tx.try_send(xml) {
+        let (xml, has_http_actions) = {
+            let mut pending = self.pending_http.lock().unwrap_or_else(|e| e.into_inner());
+            build_xml(&content, &mut pending)
+        };
+        match self.tx.try_send(QueuedToast {
+            xml,
+            has_http_actions,
+        }) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => Err(anyhow::anyhow!(
                 "{}",
@@ -175,16 +262,61 @@ fn register_aumid(app_id: &str, app_name: &str, icon: Option<&str>) -> Result<()
 }
 
 #[cfg(windows)]
-fn show_toast(app_id: &str, xml: &str) -> Result<()> {
-    use windows::core::HSTRING;
+fn show_toast(
+    app_id: &str,
+    xml: &str,
+    has_http_actions: bool,
+    pending_http: &Arc<Mutex<PendingHttpActions>>,
+    http_action_tx: &mpsc::UnboundedSender<HttpActionSpec>,
+    retained: &mut VecDeque<windows::UI::Notifications::ToastNotification>,
+) -> Result<()> {
+    use windows::core::{IInspectable, Interface, HSTRING};
     use windows::Data::Xml::Dom::XmlDocument;
-    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::{
+        ToastActivatedEventArgs, ToastNotification, ToastNotificationManager,
+    };
 
     let doc = XmlDocument::new()?;
     doc.LoadXml(&HSTRING::from(xml))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
+
+    if has_http_actions {
+        let pending = pending_http.clone();
+        let tx = http_action_tx.clone();
+        let handler = TypedEventHandler::<ToastNotification, IInspectable>::new(
+            move |_sender, args| {
+                if let Some(insp) = args.as_ref() {
+                    if let Ok(event_args) = insp.cast::<ToastActivatedEventArgs>() {
+                        if let Ok(arg) = event_args.Arguments() {
+                            let key = arg.to_string();
+                            if key.starts_with("http:") {
+                                let spec = pending
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get(&key);
+                                if let Some(spec) = spec {
+                                    let _ = tx.send(spec);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            },
+        );
+        let _ = toast.Activated(&handler);
+    }
+
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app_id))?;
     notifier.Show(&toast)?;
+
+    if has_http_actions {
+        retained.push_back(toast);
+        while retained.len() > MAX_RETAINED_TOASTS {
+            retained.pop_front();
+        }
+    }
     Ok(())
 }
 
@@ -197,8 +329,9 @@ fn show_toast(_app_id: &str, _xml: &str) -> Result<()> {
 // XML generation
 // ---------------------------------------------------------------------------
 
-fn build_xml(c: &ToastContent) -> String {
+fn build_xml(c: &ToastContent, pending_http: &mut PendingHttpActions) -> (String, bool) {
     let mut out = String::with_capacity(768);
+    let mut has_http_actions = false;
     let click = c.click_url.as_deref().unwrap_or("");
     let has_launch = !click.is_empty();
 
@@ -274,14 +407,30 @@ fn build_xml(c: &ToastContent) -> String {
     let max_custom = if scenario == "alarm" { 3 } else { 4 };
     let mut actions = String::new();
     for action in c.actions.iter().take(max_custom) {
-        if action.url.is_empty() {
-            continue;
+        match &action.kind {
+            ToastActionKind::View { url } => {
+                if url.is_empty() {
+                    continue;
+                }
+                actions.push_str("<action content=\"");
+                actions.push_str(&escape_attr(&action.label));
+                actions.push_str("\" activationType=\"protocol\" arguments=\"");
+                actions.push_str(&escape_attr(url));
+                actions.push_str("\"/>");
+            }
+            ToastActionKind::Http(spec) => {
+                if spec.url.is_empty() {
+                    continue;
+                }
+                let key = pending_http.insert(spec.clone());
+                has_http_actions = true;
+                actions.push_str("<action content=\"");
+                actions.push_str(&escape_attr(&action.label));
+                actions.push_str("\" activationType=\"foreground\" arguments=\"");
+                actions.push_str(&escape_attr(&key));
+                actions.push_str("\"/>");
+            }
         }
-        actions.push_str("<action content=\"");
-        actions.push_str(&escape_attr(&action.label));
-        actions.push_str("\" activationType=\"protocol\" arguments=\"");
-        actions.push_str(&escape_attr(&action.url));
-        actions.push_str("\"/>");
     }
     if scenario == "alarm" {
         actions.push_str("<action content=\"");
@@ -300,7 +449,7 @@ fn build_xml(c: &ToastContent) -> String {
     }
 
     out.push_str("</toast>");
-    out
+    (out, has_http_actions)
 }
 
 fn escape_xml(s: &str) -> String {
@@ -341,5 +490,48 @@ fn file_uri(path: &Path) -> String {
         format!("file:{s}")
     } else {
         format!("file:///{s}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_xml_emits_view_and_http_actions() {
+        let mut pending = PendingHttpActions::default();
+        let content = ToastContent {
+            title: Some("Deploy".into()),
+            body: "Approve release?".into(),
+            priority: 4,
+            actions: vec![
+                ToastAction {
+                    label: "Open".into(),
+                    kind: ToastActionKind::View {
+                        url: "https://example.com/ci".into(),
+                    },
+                },
+                ToastAction {
+                    label: "Approve".into(),
+                    kind: ToastActionKind::Http(HttpActionSpec {
+                        label: "Approve".into(),
+                        method: "POST".into(),
+                        url: "https://example.com/approve".into(),
+                        headers: vec![("X-Token".into(), "abc".into())],
+                        body: Some("{\"ok\":true}".into()),
+                        insecure_tls: false,
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let (xml, has_http) = build_xml(&content, &mut pending);
+        assert!(has_http);
+        assert!(xml.contains("activationType=\"protocol\" arguments=\"https://example.com/ci\""));
+        assert!(xml.contains("activationType=\"foreground\" arguments=\"http:1\""));
+        let spec = pending.get("http:1").expect("http action registered");
+        assert_eq!(spec.method, "POST");
+        assert_eq!(spec.url, "https://example.com/approve");
     }
 }

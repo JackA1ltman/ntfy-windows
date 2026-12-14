@@ -1,6 +1,6 @@
 //! Shared, thread safe application state used by both the daemon and the GUI.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -12,6 +12,9 @@ use crate::models::NtfyMessage;
 
 /// Maximum number of log lines kept in memory for the GUI.
 const MAX_LOGS: usize = 2000;
+
+/// Maximum number of recent message IDs kept for duplicate suppression.
+const MAX_SEEN_IDS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConnectionStatus {
@@ -63,6 +66,9 @@ pub struct HistoryEntry {
     /// Path of the archived (non-image) attachment, if any.
     #[serde(default)]
     pub file_path: Option<String>,
+    /// Name of the extra subscription source (empty for the primary server).
+    #[serde(default)]
+    pub source: String,
 }
 
 impl HistoryEntry {
@@ -70,12 +76,14 @@ impl HistoryEntry {
         msg: &NtfyMessage,
         image_path: Option<&Path>,
         file_path: Option<&Path>,
+        source: &str,
     ) -> Self {
         Self {
             raw: msg.clone(),
             received_at: msg.received_at(),
             image_path: image_path.map(|p| p.to_string_lossy().into_owned()),
             file_path: file_path.map(|p| p.to_string_lossy().into_owned()),
+            source: source.to_string(),
         }
     }
 
@@ -140,25 +148,53 @@ pub struct Stats {
     pub consecutive_failures: u32,
 }
 
+/// Persisted `?since=` catch-up cursor for a subscription source.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct CursorEntry {
+    #[serde(default)]
+    pub last_id: String,
+    #[serde(default)]
+    pub last_time: i64,
+}
+
+/// Live connection state of one subscription source.
+#[derive(Debug, Clone)]
+pub struct SourceStatus {
+    pub key: String,
+    pub label: String,
+    pub status: ConnectionStatus,
+    pub detail: String,
+}
+
 /// The mutable part of the application state.
 pub struct AppState {
     pub config: Config,
     pub status: ConnectionStatus,
     pub status_detail: String,
+    pub source_statuses: Vec<SourceStatus>,
     pub connected_since: Option<DateTime<Local>>,
     pub history: VecDeque<HistoryEntry>,
     pub stats: Stats,
     pub last_error: Option<String>,
     /// Whether the history has unsaved changes.
     pub dirty: bool,
+    /// Per-source catch-up cursors (`cursor_key` -> last message id/time).
+    pub cursors: HashMap<String, CursorEntry>,
+    pub cursors_dirty: bool,
+    /// Bounded recent message ID cache to suppress duplicates after `?since=` catch-up.
+    seen_ids: HashSet<String>,
+    seen_order: VecDeque<String>,
 }
+
+type CallbackSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
 /// Cheap cloneable handle to the shared state.
 #[derive(Clone)]
 pub struct SharedState {
     inner: Arc<Mutex<AppState>>,
     logs: Arc<Mutex<LogBuffer>>,
-    waker: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    waker: CallbackSlot,
+    show_window: CallbackSlot,
 }
 
 impl SharedState {
@@ -167,16 +203,22 @@ impl SharedState {
             config,
             status: ConnectionStatus::Disconnected,
             status_detail: "未连接".to_string(),
+            source_statuses: Vec::new(),
             connected_since: None,
             history: VecDeque::new(),
             stats: Stats::default(),
             last_error: None,
             dirty: false,
+            cursors: HashMap::new(),
+            cursors_dirty: false,
+            seen_ids: HashSet::new(),
+            seen_order: VecDeque::new(),
         };
         Self {
             inner: Arc::new(Mutex::new(state)),
             logs: Arc::new(Mutex::new(LogBuffer::default())),
             waker: Arc::new(Mutex::new(None)),
+            show_window: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -189,6 +231,23 @@ impl SharedState {
     /// to repaint on demand instead of polling continuously.
     pub fn set_waker<F: Fn() + Send + Sync + 'static>(&self, f: F) {
         *self.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+    }
+
+    /// Register a callback that restores and focuses the GUI window when a
+    /// duplicate launch chooses to open the UI.
+    pub fn set_show_window<F: Fn() + Send + Sync + 'static>(&self, f: F) {
+        *self.show_window.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+    }
+
+    /// Invoke the registered show-window callback, if running in GUI mode.
+    pub fn trigger_show_window(&self) -> bool {
+        let guard = self.show_window.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = guard.as_ref() {
+            f();
+            true
+        } else {
+            false
+        }
     }
 
     /// Wake the registered waker, if any.
@@ -249,25 +308,182 @@ impl SharedState {
         guard.dirty = false;
     }
 
-    /// Returns `true` (and clears the flag) if the history changed since the
-    /// last save. Used to avoid writing the history file when nothing changed.
-    pub fn take_dirty(&self) -> bool {
+    /// Returns `true` (and clears the flag) if the history or cursors changed
+    /// since the last save.
+    pub fn take_dirty(&self) -> (bool, bool) {
         let mut s = self.lock();
-        std::mem::take(&mut s.dirty)
+        (
+            std::mem::take(&mut s.dirty),
+            std::mem::take(&mut s.cursors_dirty),
+        )
     }
 
-    pub fn set_status(&self, status: ConnectionStatus, detail: impl Into<String>) {
+    /// Reset per-source status rows when the active source list changes.
+    pub fn reset_sources(&self, entries: Vec<(String, String)>) {
         {
             let mut s = self.lock();
-            s.status = status;
-            s.status_detail = detail.into();
-            if status == ConnectionStatus::Connected {
-                s.connected_since = Some(Local::now());
+            s.source_statuses = entries
+                .into_iter()
+                .map(|(key, label)| SourceStatus {
+                    key,
+                    label,
+                    status: ConnectionStatus::Disconnected,
+                    detail: crate::i18n::tr("未连接").to_string(),
+                })
+                .collect();
+            if s.source_statuses.is_empty() {
+                s.status = ConnectionStatus::Disconnected;
+                s.status_detail = crate::i18n::tr("尚未配置订阅主题").to_string();
+                s.connected_since = None;
+            }
+        }
+        self.wake();
+    }
+
+    /// Update the connection status of one source and recompute aggregate status.
+    pub fn set_source_status(
+        &self,
+        key: &str,
+        label: &str,
+        status: ConnectionStatus,
+        detail: impl Into<String>,
+    ) {
+        let detail = detail.into();
+        {
+            let mut s = self.lock();
+            if let Some(entry) = s.source_statuses.iter_mut().find(|e| e.key == key) {
+                entry.status = status;
+                entry.detail = detail.clone();
+            } else {
+                s.source_statuses.push(SourceStatus {
+                    key: key.to_string(),
+                    label: label.to_string(),
+                    status,
+                    detail: detail.clone(),
+                });
+            }
+
+            if s.source_statuses.len() <= 1 {
+                s.status = status;
+                s.status_detail = detail;
+            } else {
+                let total = s.source_statuses.len();
+                let connected = s
+                    .source_statuses
+                    .iter()
+                    .filter(|e| e.status == ConnectionStatus::Connected)
+                    .count();
+                let connecting = s
+                    .source_statuses
+                    .iter()
+                    .filter(|e| e.status == ConnectionStatus::Connecting)
+                    .count();
+                let errored = s
+                    .source_statuses
+                    .iter()
+                    .filter(|e| e.status == ConnectionStatus::Error)
+                    .count();
+                let c_str = connected.to_string();
+                let t_str = total.to_string();
+                if connected == total {
+                    s.status = ConnectionStatus::Connected;
+                    s.status_detail = crate::i18n::tr_args(
+                        "已连接 ({ok}/{total} 个订阅源)",
+                        &[("ok", c_str.as_str()), ("total", t_str.as_str())],
+                    );
+                } else if connected > 0 {
+                    s.status = ConnectionStatus::Connected;
+                    s.status_detail = crate::i18n::tr_args(
+                        "部分连接 ({ok}/{total} 个订阅源)",
+                        &[("ok", c_str.as_str()), ("total", t_str.as_str())],
+                    );
+                } else if connecting > 0 {
+                    s.status = ConnectionStatus::Connecting;
+                    s.status_detail = crate::i18n::tr_args(
+                        "正在连接 ({ok}/{total} 个订阅源)...",
+                        &[("ok", c_str.as_str()), ("total", t_str.as_str())],
+                    );
+                } else if errored > 0 {
+                    s.status = ConnectionStatus::Error;
+                    s.status_detail = detail;
+                } else {
+                    s.status = ConnectionStatus::Disconnected;
+                    s.status_detail = detail;
+                }
+            }
+
+            if s.status == ConnectionStatus::Connected {
+                if s.connected_since.is_none() {
+                    s.connected_since = Some(Local::now());
+                }
             } else {
                 s.connected_since = None;
             }
         }
         self.wake();
+    }
+
+    /// Record a message ID as seen. Returns `true` if the ID is new (or empty),
+    /// `false` if this ID was already processed and should be skipped.
+    pub fn mark_seen(&self, id: &str) -> bool {
+        if id.is_empty() {
+            return true;
+        }
+        let mut s = self.lock();
+        if s.seen_ids.contains(id) {
+            return false;
+        }
+        let owned = id.to_string();
+        s.seen_ids.insert(owned.clone());
+        s.seen_order.push_back(owned);
+        while s.seen_order.len() > MAX_SEEN_IDS {
+            if let Some(old) = s.seen_order.pop_front() {
+                s.seen_ids.remove(&old);
+            }
+        }
+        true
+    }
+
+    /// Advance the persisted `?since=` cursor for `source_key`.
+    pub fn record_cursor(&self, source_key: &str, id: &str, time: i64) {
+        if id.is_empty() && time <= 0 {
+            return;
+        }
+        let mut s = self.lock();
+        let entry = s.cursors.entry(source_key.to_string()).or_default();
+        let newer = time >= entry.last_time || entry.last_id.is_empty();
+        if newer {
+            if !id.is_empty() {
+                entry.last_id = id.to_string();
+            }
+            if time > entry.last_time {
+                entry.last_time = time;
+            }
+            s.cursors_dirty = true;
+        }
+    }
+
+    /// Return the `?since=` query value (`last_id` preferred, else unix timestamp)
+    /// for `source_key`, if any previous message has been seen on that source.
+    pub fn cursor_since(&self, source_key: &str) -> Option<String> {
+        let s = self.lock();
+        let entry = s.cursors.get(source_key)?;
+        if !entry.last_id.is_empty() {
+            Some(entry.last_id.clone())
+        } else if entry.last_time > 0 {
+            Some(entry.last_time.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Return the last known unix timestamp for `source_key` (used by poll mode).
+    pub fn cursor_timestamp(&self, source_key: &str) -> Option<i64> {
+        let s = self.lock();
+        s.cursors
+            .get(source_key)
+            .map(|e| e.last_time)
+            .filter(|&t| t > 0)
     }
 
     pub fn set_error(&self, message: String) {
@@ -367,5 +583,97 @@ impl SharedState {
             s.history.pop_back();
         }
         s.history.shrink_to_fit();
+
+        // Seed the deduplication cache from loaded history so an immediate
+        // `?since=` catch-up after restart never replays already-archived items.
+        let ids: Vec<String> = s
+            .history
+            .iter()
+            .rev()
+            .map(|h| h.raw.id.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
+        for id in ids {
+            if s.seen_ids.insert(id.clone()) {
+                s.seen_order.push_back(id);
+                while s.seen_order.len() > MAX_SEEN_IDS {
+                    if let Some(old) = s.seen_order.pop_front() {
+                        s.seen_ids.remove(&old);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn save_cursors(&self) {
+        let cursors: HashMap<String, CursorEntry> = {
+            let mut s = self.lock();
+            s.cursors_dirty = false;
+            s.cursors.clone()
+        };
+        let path = crate::config::cursors_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(file) = std::fs::File::create(path) {
+            use std::io::Write as _;
+            let mut writer = std::io::BufWriter::new(file);
+            if serde_json::to_writer(&mut writer, &cursors).is_ok() {
+                let _ = writer.flush();
+            }
+        }
+    }
+
+    pub fn load_cursors(&self) {
+        let path = crate::config::cursors_path();
+        let Ok(file) = std::fs::File::open(path) else {
+            return;
+        };
+        let reader = std::io::BufReader::new(file);
+        let Ok(cursors) = serde_json::from_reader::<_, HashMap<String, CursorEntry>>(reader) else {
+            return;
+        };
+        self.lock().cursors = cursors;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_and_cursor_tracking_work() {
+        let state = SharedState::new(Config::default());
+        assert!(state.mark_seen("msg1"));
+        assert!(!state.mark_seen("msg1"));
+        assert!(state.mark_seen("msg2"));
+        assert!(state.mark_seen("")); // empty id never blocks
+
+        assert_eq!(state.cursor_since("src1"), None);
+        state.record_cursor("src1", "msg1", 100);
+        assert_eq!(state.cursor_since("src1").as_deref(), Some("msg1"));
+        // Older message should not move cursor backwards.
+        state.record_cursor("src1", "msg0", 50);
+        assert_eq!(state.cursor_since("src1").as_deref(), Some("msg1"));
+        // Newer message advances cursor.
+        state.record_cursor("src1", "msg2", 200);
+        assert_eq!(state.cursor_since("src1").as_deref(), Some("msg2"));
+        assert_eq!(state.cursor_timestamp("src1"), Some(200));
+    }
+
+    #[test]
+    fn multi_source_status_aggregates_correctly() {
+        let state = SharedState::new(Config::default());
+        state.reset_sources(vec![
+            ("s1".into(), "Primary".into()),
+            ("s2".into(), "Work".into()),
+        ]);
+        state.set_source_status("s1", "Primary", ConnectionStatus::Connected, "ok");
+        assert_eq!(state.lock().status, ConnectionStatus::Connected);
+        state.set_source_status("s2", "Work", ConnectionStatus::Error, "boom");
+        // Still partially connected.
+        assert_eq!(state.lock().status, ConnectionStatus::Connected);
+        state.set_source_status("s1", "Primary", ConnectionStatus::Error, "down");
+        assert_eq!(state.lock().status, ConnectionStatus::Error);
     }
 }

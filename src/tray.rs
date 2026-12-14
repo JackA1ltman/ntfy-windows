@@ -50,6 +50,12 @@ pub fn run_headless(
     {
         use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 
+        let status_hint = MenuItem::new(
+            crate::i18n::tr("后台静默模式运行中（双击程序可打开界面）"),
+            false,
+            None,
+        );
+        let top_sep = PredefinedMenuItem::separator();
         let reconnect = MenuItem::new(crate::i18n::tr("重新连接"), true, None);
         let test = MenuItem::new(crate::i18n::tr("测试通知"), true, None);
         let open_config = MenuItem::new(crate::i18n::tr("打开配置文件"), true, None);
@@ -58,7 +64,9 @@ pub fn run_headless(
         let separator = PredefinedMenuItem::separator();
 
         let menu = Menu::new();
-        let items: [&dyn tray_icon::menu::IsMenuItem; 6] = [
+        let items: [&dyn tray_icon::menu::IsMenuItem; 8] = [
+            &status_hint,
+            &top_sep,
             &reconnect,
             &test,
             &open_config,
@@ -105,6 +113,7 @@ pub fn run_headless(
                 let _ = open::that(&dir);
             } else if event.id == quit_id {
                 state.save_history();
+                state.save_cursors();
                 std::process::exit(0);
             }
         }));

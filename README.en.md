@@ -173,12 +173,15 @@ Default path: `<program dir>\config.json` (or `--config`; legacy `.toml` files a
     "password": "",
     "token": ""
   },
+  "sources": [],
+  "topic_rules": [],
   "connection": {
     "transport": "auto",
     "retry_initial_secs": 2,
     "retry_max_secs": 120,
     "retry_max_attempts": 0,
-    "poll_interval_secs": 15
+    "poll_interval_secs": 15,
+    "catch_up": true
   },
   "notification": {
     "enabled": true,
@@ -197,7 +200,9 @@ Default path: `<program dir>\config.json` (or `--config`; legacy `.toml` files a
     "files_dir": "",
     "max_file_mb": 20,
     "sticky_min_priority": 5,
-    "sticky_scenario": "reminder"
+    "sticky_scenario": "reminder",
+    "archive_retention_days": 30,
+    "max_archive_mb": 500
   },
   "ui": {
     "theme": "dark",
@@ -219,6 +224,7 @@ Data locations:
 | --- | --- |
 | Config | `<program dir>\config.json` (fallback: `%APPDATA%\ntfy-windows\config.json`) |
 | History | `%APPDATA%\ntfy-windows\history.json` |
+| Cursors | `%APPDATA%\ntfy-windows\cursors.json` |
 | Logs | `%LOCALAPPDATA%\ntfy-windows\logs\ntfy-windows.YYYY-MM-DD.log` |
 | Images | `<image_dir>` (default `%LOCALAPPDATA%\ntfy-windows\images\`; toast icons under `images\icons\`) |
 | Files | `<files_dir>` (default `%LOCALAPPDATA%\ntfy-windows\files\`) |
@@ -253,7 +259,18 @@ Data locations:
   - `retry_initial_secs`, `retry_max_secs`, `retry_max_attempts` (`0` = unlimited)
   - `poll_interval_secs`: polling interval
 - **Single instance**: a loopback port (`127.0.0.1:49723`) guarantees only one instance
-  runs; a second launch exits with a log message.
+  runs. Launching the GUI while an instance is already running (including `--no-gui`) shows
+  a dialog letting you open the GUI or keep the background instance running silently; the
+  `--no-gui` tray menu also shows a silent-mode reminder.
+- **Offline catch-up & deduplication**: with `connection.catch_up` (`true` by default), the
+  last message ID per source is saved to `cursors.json` and sent via `?since=` on reconnect
+  or startup, with ID deduplication to avoid duplicate toasts.
+- **Multi-server sources & per-topic rules**: add extra servers under `sources` and override
+  mute, history-only, priority, sticky threshold, or icon per topic (or `source/topic`) under
+  `topic_rules`.
+- **Archive retention**: `notification.archive_retention_days` (default `30`) and
+  `notification.max_archive_mb` (default `500`) automatically prune old/oversized archived
+  images and files (`0` = unlimited).
 - **Tray quit**: the tray menu and the window "Quit" button really terminate the process.
 
 > Subscribe URLs follow the official API: the topic is in the **path**, e.g.
@@ -336,8 +353,9 @@ cargo wix
 - Notifications at or above `notification.sticky_min_priority` (default 5) stay on screen
   until handled, using `scenario="reminder"` or `"alarm"` (alarm also loops the sound).
 - Known emoji tags are added to the title; unknown tags are appended as `#tag`.
-- `click` becomes the toast body click action; `view` actions become toast buttons.
-  `broadcast` (Android) and `http` actions are ignored on Windows.
+- `click` becomes the toast body click action; `view` (open URL) and `http` (background HTTP
+  request with custom method / headers / body) actions become toast buttons. `broadcast`
+  (Android) actions are ignored on Windows.
 
 ---
 

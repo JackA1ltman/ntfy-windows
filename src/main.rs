@@ -80,6 +80,9 @@ impl CliOptions {
     }
 }
 
+/// Loopback port used as single-instance lock and local wake/switch IPC.
+const INSTANCE_PORT: u16 = 49723;
+
 /// Result of the single instance check.
 enum InstanceLock {
     /// We own the lock (or could not create one for a non-conflict reason).
@@ -93,10 +96,118 @@ enum InstanceLock {
 /// The listener is kept alive for the whole process lifetime and released by
 /// the OS automatically when the process exits (so stale locks are impossible).
 fn single_instance() -> InstanceLock {
-    match std::net::TcpListener::bind(("127.0.0.1", 49723)) {
+    match std::net::TcpListener::bind(("127.0.0.1", INSTANCE_PORT)) {
         Ok(listener) => InstanceLock::Acquired(Some(listener)),
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => InstanceLock::AlreadyRunning,
         Err(_) => InstanceLock::Acquired(None),
+    }
+}
+
+/// Send a single-line IPC command to the already-running instance and return its
+/// first response line (if any).
+fn send_instance_ipc(cmd: &str) -> Option<String> {
+    use std::io::{BufRead, BufReader, Write};
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], INSTANCE_PORT));
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    stream.write_all(cmd.as_bytes()).ok()?;
+    stream.write_all(b"\n").ok()?;
+    let _ = stream.flush();
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream);
+    reader.read_line(&mut line).ok()?;
+    Some(line.trim().to_string())
+}
+
+/// Ask the user whether a duplicate GUI launch should open the GUI or keep the
+/// existing background instance running silently.
+#[cfg(windows)]
+fn prompt_duplicate_open_gui() -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_ICONINFORMATION, MB_SETFOREGROUND, MB_YESNO,
+    };
+    let title = HSTRING::from("ntfy-windows");
+    let text = HSTRING::from(crate::i18n::tr(
+        "检测到 ntfy-windows 已在后台运行。\n\n选择「是」打开图形界面（GUI）；\n选择「否」关闭提示并保持后台静默运行。",
+    ));
+    let ret = unsafe {
+        MessageBoxW(
+            None,
+            &text,
+            &title,
+            MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND,
+        )
+    };
+    if ret == IDYES {
+        use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(not(windows))]
+fn prompt_duplicate_open_gui() -> bool {
+    false
+}
+
+/// Serve tiny loopback IPC commands (`PING`, `SHOW`, `QUIT`) on the single-
+/// instance listener inside the existing tokio runtime (zero extra OS threads).
+async fn serve_instance_ipc(
+    std_listener: std::net::TcpListener,
+    is_gui: bool,
+    state: SharedState,
+    cmd_tx: mpsc::UnboundedSender<Command>,
+    cancel: CancellationToken,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    if std_listener.set_nonblocking(true).is_err() {
+        return;
+    }
+    let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
+        return;
+    };
+    loop {
+        let stream = tokio::select! {
+            _ = cancel.cancelled() => break,
+            res = listener.accept() => match res {
+                Ok((s, _)) => s,
+                Err(_) => continue,
+            }
+        };
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.is_err() {
+            continue;
+        }
+        match line.trim() {
+            "PING" => {
+                let reply = if is_gui { b"GUI\n".as_slice() } else { b"NOGUI\n".as_slice() };
+                let _ = write_half.write_all(reply).await;
+            }
+            "SHOW" => {
+                let shown = state.trigger_show_window();
+                let reply = if shown { b"OK\n".as_slice() } else { b"NOGUI\n".as_slice() };
+                let _ = write_half.write_all(reply).await;
+            }
+            "QUIT" => {
+                let _ = write_half.write_all(b"OK\n").await;
+                let _ = write_half.shutdown().await;
+                drop(listener);
+                let _ = cmd_tx.send(Command::Shutdown);
+                cancel.cancel();
+                state.save_history();
+                state.save_cursors();
+                std::process::exit(0);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -251,15 +362,61 @@ fn main() -> anyhow::Result<()> {
     );
     config::ensure_data_dirs(&config);
 
-    // Enforce a single running instance.
-    let _instance_guard = match single_instance() {
-        InstanceLock::Acquired(guard) => guard,
+    // Enforce a single running instance. When launched in GUI mode while an
+    // instance is already running, prompt whether to open the GUI or keep the
+    // background instance running silently.
+    let instance_listener = match single_instance() {
+        InstanceLock::Acquired(listener) => listener,
         InstanceLock::AlreadyRunning => {
-            error!(
-                "{}",
-                crate::i18n::tr("检测到另一个 ntfy-windows 实例正在运行，本次启动已取消")
-            );
-            return Ok(());
+            if options.no_gui {
+                info!(
+                    "{}",
+                    crate::i18n::tr("检测到另一个 ntfy-windows 实例正在运行，本次启动已取消")
+                );
+                return Ok(());
+            }
+            if !prompt_duplicate_open_gui() {
+                return Ok(());
+            }
+            let mode = send_instance_ipc("PING").unwrap_or_default();
+            match mode.as_str() {
+                "GUI" => {
+                    let _ = send_instance_ipc("SHOW");
+                    return Ok(());
+                }
+                "NOGUI" => {
+                    // Existing instance is headless (`--no-gui`): ask it to exit
+                    // so this process can take over in GUI mode.
+                    let _ = send_instance_ipc("QUIT");
+                    let mut acquired = None;
+                    for _ in 0..30 {
+                        std::thread::sleep(Duration::from_millis(100));
+                        if let InstanceLock::Acquired(l) = single_instance() {
+                            acquired = Some(l);
+                            break;
+                        }
+                    }
+                    match acquired {
+                        Some(listener) => listener,
+                        None => {
+                            error!(
+                                "{}",
+                                crate::i18n::tr(
+                                    "检测到另一个 ntfy-windows 实例正在运行，本次启动已取消"
+                                )
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+                _ => {
+                    error!(
+                        "{}",
+                        crate::i18n::tr("检测到另一个 ntfy-windows 实例正在运行，本次启动已取消")
+                    );
+                    return Ok(());
+                }
+            }
         }
     };
 
@@ -302,24 +459,30 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    let notifier = Arc::new(WindowsNotifier::new(&config.notification.app_id));
+    let (http_action_tx, http_action_rx) =
+        mpsc::unbounded_channel::<windows_notifier::HttpActionSpec>();
+    let notifier = Arc::new(WindowsNotifier::new(&config.notification.app_id, http_action_tx));
 
-    // The daemon is I/O bound (one long-lived subscription stream plus the
+    // The daemon is I/O bound (long-lived subscription streams plus the
     // occasional attachment download), so a single-threaded tokio runtime on
     // one dedicated background thread is enough and avoids extra worker stacks.
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Command>();
     let cancel = CancellationToken::new();
 
     state.load_history();
+    state.load_cursors();
 
     let daemon = Daemon {
         state: state.clone(),
         notifier: notifier.clone(),
         cmd_rx,
+        http_action_rx,
         cancel: cancel.clone(),
     };
     let rt_state = state.clone();
     let rt_cancel = cancel.clone();
+    let rt_cmd_tx = cmd_tx.clone();
+    let is_gui = !options.no_gui;
     let rt_thread = std::thread::Builder::new()
         .name("ntfy-rt".to_string())
         .stack_size(1024 * 1024)
@@ -336,23 +499,40 @@ fn main() -> anyhow::Result<()> {
                 }
             };
             runtime.block_on(async move {
-                let history_state = rt_state;
-                let history_cancel = rt_cancel;
+                let history_state = rt_state.clone();
+                let history_cancel = rt_cancel.clone();
                 let history_task = tokio::spawn(async move {
                     let mut ticker = tokio::time::interval(Duration::from_secs(30));
                     loop {
                         tokio::select! {
                             _ = history_cancel.cancelled() => break,
                             _ = ticker.tick() => {
-                                if history_state.take_dirty() {
+                                let (hist_dirty, cur_dirty) = history_state.take_dirty();
+                                if hist_dirty {
                                     history_state.save_history();
+                                }
+                                if cur_dirty {
+                                    history_state.save_cursors();
                                 }
                             }
                         }
                     }
                 });
+                let ipc_task = instance_listener.map(|listener| {
+                    tokio::spawn(serve_instance_ipc(
+                        listener,
+                        is_gui,
+                        rt_state,
+                        rt_cmd_tx,
+                        rt_cancel,
+                    ))
+                });
                 daemon.run().await;
                 let _ = history_task.await;
+                if let Some(t) = ipc_task {
+                    t.abort();
+                    let _ = t.await;
+                }
             });
         })
         .context("启动后台运行时线程失败")?;
@@ -404,6 +584,7 @@ fn main() -> anyhow::Result<()> {
     cancel.cancel();
     std::thread::sleep(Duration::from_millis(300));
     state.save_history();
+    state.save_cursors();
     let _ = rt_thread;
 
     info!("{}", crate::i18n::tr("已退出"));
