@@ -764,6 +764,19 @@ async fn handle_message(
         source_name,
     ));
 
+    // Only dispatch local command hooks for real server messages (never for
+    // synthetic TestNotification clicks).
+    if track_cursor {
+        crate::hooks::dispatch_hooks(
+            &config.hooks,
+            &state,
+            source_name,
+            &message,
+            saved_image.as_deref(),
+            saved_file.as_deref(),
+        );
+    }
+
     let rule = config.topic_rule(source_name, &message.topic);
     if !n.enabled || rule.is_some_and(|r| r.history_only) {
         return;

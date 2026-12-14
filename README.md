@@ -204,6 +204,10 @@ cargo build --release
     "archive_retention_days": 30,
     "max_archive_mb": 500
   },
+  "hooks": {
+    "enabled": false,
+    "rules": []
+  },
   "ui": {
     "theme": "dark",
     "history_limit": 500,
@@ -267,6 +271,7 @@ cargo build --release
 - **离线补收与去重**：开启 `connection.catch_up`（默认 `true`）后，按订阅源持久化最后收到的消息 ID（`cursors.json`），断线重连或开机启动时自动带 `?since=` 补收离线缓存消息，并基于消息 ID 自动去重。
 - **多订阅源与分主题策略**：除主服务器外，可在 `sources` 中添加多个额外 ntfy 服务器并发订阅，并在 `topic_rules` 中为单个主题（或 `订阅源名/主题名`）独立配置静音、仅记历史不弹窗、优先级与常驻阈值或自定义图标。
 - **归档自动清理**：`notification.archive_retention_days`（默认 30 天）与 `notification.max_archive_mb`（默认 500 MB）会自动清理过期或超限的图片与附件归档（设为 `0` 表示不限制）。
+- **本地命令钩子（Hooks，默认关闭）**：可在 `hooks`（或 GUI「设置 → 本地命令触发」）中开启并配置白名单命令/脚本，按主题（`topic` 或 `订阅源名/主题名`）、标签、关键字与最低优先级触发。消息内容**绝不拼接进命令行**，统一通过 `NTFY_TOPIC`、`NTFY_TITLE`、`NTFY_MESSAGE`、`NTFY_PRIORITY`、`NTFY_TAGS`、`NTFY_SOURCE`、`NTFY_CLICK`、`NTFY_IMAGE_PATH`、`NTFY_FILE_PATH` 等环境变量传入；默认隐藏控制台窗口、限制最大并发数与超时时间，并自动跳过超过 2 分钟的离线补收消息（`skip_stale: true`）。
 - **托盘退出**：托盘菜单与窗口右上角的「退出」按钮都会真正结束进程；
   关闭窗口（X）则最小化到托盘（可在设置中关闭该行为）。
 

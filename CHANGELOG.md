@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Local command hooks (`hooks`, disabled by default): trigger allowlisted local programs or
+  scripts on matching topic (`topic` or `source/topic`), tag, keyword, and priority. Message
+  metadata is passed strictly through `NTFY_*` environment variables (never interpolated into
+  the command line), with hidden console windows (`CREATE_NO_WINDOW`), concurrency capping
+  (max 4), execution timeouts, and `skip_stale` (default `true`, skips catch-up replays
+  older than 2 minutes).
 - Offline message catch-up (`connection.catch_up`, default `true`): persist per-source
   message cursors (`%APPDATA%\ntfy-windows\cursors.json`) and pass `?since=<last_id>` on
   connect/reconnect across JSON, SSE, WebSocket, and poll transports, with bounded
@@ -57,6 +63,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Disable OpenGL WGL `vsync` (`NativeOptions::vsync = false`) so Windows DWM handles
+  windowed presentation without triggering whole-window flicker on mouse movement under AMD
+  Radeon OpenGL drivers.
 - Share `NtfyClient`'s `reqwest::Client` for attachment and icon downloads instead of
   maintaining a second client that ignored `server.insecure_tls`.
 

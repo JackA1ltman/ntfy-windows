@@ -25,6 +25,8 @@ pub struct Config {
     pub topic_rules: Vec<TopicRule>,
     pub connection: ConnectionConfig,
     pub notification: NotificationConfig,
+    /// Optional local command hooks triggered by matching notifications (disabled by default).
+    pub hooks: HooksConfig,
     pub ui: UiConfig,
     pub logging: LoggingConfig,
 }
@@ -40,8 +42,68 @@ impl Default for Config {
             topic_rules: Vec::new(),
             connection: ConnectionConfig::default(),
             notification: NotificationConfig::default(),
+            hooks: HooksConfig::default(),
             ui: UiConfig::default(),
             logging: LoggingConfig::default(),
+        }
+    }
+}
+
+/// Configuration for local command/script hooks triggered on matching messages.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HooksConfig {
+    /// Master switch. Disabled by default for safety.
+    pub enabled: bool,
+    /// Allowlisted local command rules.
+    pub rules: Vec<CommandHook>,
+}
+
+/// A single allowlisted local command/script hook.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandHook {
+    /// Friendly name shown in logs and the GUI.
+    pub name: String,
+    pub enabled: bool,
+    /// Topic filter: empty = any topic, `"topic"`, or `"source/topic"`.
+    pub topic: String,
+    /// Optional required tag (case-insensitive match; empty = any).
+    pub tag: String,
+    /// Optional case-insensitive substring required in title or message (empty = any).
+    pub keyword: String,
+    /// Minimum priority (`1..=5`) required to trigger.
+    pub min_priority: i32,
+    /// Executable path or name (never interpolated with untrusted message data).
+    pub program: String,
+    /// Static command-line arguments.
+    pub args: Vec<String>,
+    /// Optional working directory (empty = inherit current directory).
+    pub working_dir: String,
+    /// Maximum runtime in seconds before the child process is killed (`1..=600`).
+    pub timeout_secs: u64,
+    /// Suppress creating a console window on Windows (`CREATE_NO_WINDOW`).
+    pub hide_window: bool,
+    /// Skip triggering when the message timestamp is older than 120 seconds
+    /// (prevents stale offline `?since=` catch-up commands from firing on boot).
+    pub skip_stale: bool,
+}
+
+impl Default for CommandHook {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+            topic: String::new(),
+            tag: String::new(),
+            keyword: String::new(),
+            min_priority: 1,
+            program: String::new(),
+            args: Vec::new(),
+            working_dir: String::new(),
+            timeout_secs: 30,
+            hide_window: true,
+            skip_stale: true,
         }
     }
 }

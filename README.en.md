@@ -204,6 +204,10 @@ Default path: `<program dir>\config.json` (or `--config`; legacy `.toml` files a
     "archive_retention_days": 30,
     "max_archive_mb": 500
   },
+  "hooks": {
+    "enabled": false,
+    "rules": []
+  },
   "ui": {
     "theme": "dark",
     "history_limit": 500,
@@ -271,6 +275,12 @@ Data locations:
 - **Archive retention**: `notification.archive_retention_days` (default `30`) and
   `notification.max_archive_mb` (default `500`) automatically prune old/oversized archived
   images and files (`0` = unlimited).
+- **Local command hooks (disabled by default)**: opt in via `hooks.enabled` (or GUI
+  "Settings → Local command hooks") to run allowlisted local programs/scripts when a
+  notification matches topic (`topic` or `source/topic`), tag, keyword, and priority.
+  Message fields are never interpolated into arguments and are passed strictly via
+  `NTFY_*` environment variables, with `CREATE_NO_WINDOW`, timeouts, concurrency limits,
+  and `skip_stale: true` (ignores catch-up messages older than 2 minutes).
 - **Tray quit**: the tray menu and the window "Quit" button really terminate the process.
 
 > Subscribe URLs follow the official API: the topic is in the **path**, e.g.

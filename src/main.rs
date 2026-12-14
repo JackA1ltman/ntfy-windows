@@ -16,6 +16,7 @@ mod cpu_debug;
 mod daemon;
 mod emoji;
 mod gui;
+mod hooks;
 mod i18n;
 mod logging;
 mod mem_debug;

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::config::{AuthMethod, Config, SubscriptionSource, TopicRule, Transport};
+use crate::config::{AuthMethod, CommandHook, Config, SubscriptionSource, TopicRule, Transport};
 use crate::state::{Command, ConnectionStatus, SharedState};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -41,6 +41,8 @@ pub struct GuiApp {
     /// Raw comma-separated editing buffers for `draft.sources[i].topics`, kept
     /// separate so typing `, ` does not get stripped mid-keystroke.
     source_topics_input: Vec<String>,
+    /// Raw space/quote-separated editing buffers for `draft.hooks.rules[i].args`.
+    hook_args_input: Vec<String>,
     history_search: String,
     history_topic: Option<String>,
     toast: Option<(String, Instant)>,
@@ -66,6 +68,11 @@ pub fn run(
             .with_min_inner_size([880.0, 560.0])
             .with_title("ntfy-windows")
             .with_visible(!start_minimized),
+        // Avoid WGL vsync (wglSwapIntervalEXT(1)) on Windows: DWM already
+        // composites windowed apps tear-free, while WGL vsync on event-driven
+        // (0 FPS idle) OpenGL windows triggers whole-window VRR/MPO flicker on
+        // AMD Radeon drivers whenever the mouse moves.
+        vsync: false,
         ..Default::default()
     };
     tracing::info!(
@@ -163,6 +170,12 @@ impl GuiApp {
             .iter()
             .map(|s| s.topics.join(", "))
             .collect();
+        let hook_args_input = draft
+            .hooks
+            .rules
+            .iter()
+            .map(|h| crate::hooks::join_args(&h.args))
+            .collect();
 
         Self {
             state,
@@ -173,6 +186,7 @@ impl GuiApp {
             tab: Tab::Dashboard,
             new_topic: String::new(),
             source_topics_input,
+            hook_args_input,
             history_search: String::new(),
             history_topic: None,
             toast: None,
@@ -195,6 +209,11 @@ impl GuiApp {
         for (idx, src) in self.draft.sources.iter_mut().enumerate() {
             if let Some(raw) = self.source_topics_input.get(idx) {
                 src.topics = parse_topics_csv(raw);
+            }
+        }
+        for (idx, hook) in self.draft.hooks.rules.iter_mut().enumerate() {
+            if let Some(raw) = self.hook_args_input.get(idx) {
+                hook.args = crate::hooks::split_args(raw);
             }
         }
         if let Err(e) = self.draft.save() {
@@ -1145,6 +1164,122 @@ impl GuiApp {
                         &mut self.draft.ui.close_to_tray,
                         crate::i18n::tr("关闭窗口时最小化到系统托盘"),
                     );
+                });
+
+                ui.collapsing(crate::i18n::tr("本地命令触发（Hooks）"), |ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(0xe6, 0xb4, 0x00),
+                        crate::i18n::tr(
+                            "安全提示：默认关闭。仅执行下方白名单预定义的本地程序与固定参数，消息内容仅通过 NTFY_* 环境变量传入。",
+                        ),
+                    );
+                    ui.checkbox(
+                        &mut self.draft.hooks.enabled,
+                        crate::i18n::tr("启用本地命令触发（收到匹配消息时自动执行本地脚本）"),
+                    );
+                    if ui.button(crate::i18n::tr("添加命令规则")).clicked() {
+                        self.draft.hooks.rules.push(CommandHook {
+                            name: format!("hook-{}", self.draft.hooks.rules.len() + 1),
+                            ..Default::default()
+                        });
+                        self.hook_args_input.push(String::new());
+                    }
+                    if self.hook_args_input.len() < self.draft.hooks.rules.len() {
+                        for i in self.hook_args_input.len()..self.draft.hooks.rules.len() {
+                            self.hook_args_input
+                                .push(crate::hooks::join_args(&self.draft.hooks.rules[i].args));
+                        }
+                    }
+                    ui.add_space(6.0);
+                    let mut remove_hook: Option<usize> = None;
+                    for (idx, hook) in self.draft.hooks.rules.iter_mut().enumerate() {
+                        let raw_args = &mut self.hook_args_input[idx];
+                        ui.push_id(("hook", idx), |ui| {
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut hook.enabled, crate::i18n::tr("启用"));
+                                    ui.label(crate::i18n::tr("名称:"));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut hook.name)
+                                            .desired_width(140.0),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .small_button(format!(
+                                                    "❌ {}",
+                                                    crate::i18n::tr("移除")
+                                                ))
+                                                .clicked()
+                                            {
+                                                remove_hook = Some(idx);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(crate::i18n::tr("主题过滤:"));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut hook.topic)
+                                            .desired_width(140.0),
+                                    );
+                                    ui.label(crate::i18n::tr("标签过滤:"));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut hook.tag)
+                                            .desired_width(100.0),
+                                    );
+                                    ui.label(crate::i18n::tr("关键字:"));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut hook.keyword)
+                                            .desired_width(120.0),
+                                    );
+                                });
+                                ui.weak(crate::i18n::tr(
+                                    "过滤项留空表示不限；主题可写“主题名”或“订阅源名/主题名”。",
+                                ));
+                                ui.add(
+                                    egui::Slider::new(&mut hook.min_priority, 1..=5)
+                                        .text(crate::i18n::tr("最低触发优先级")),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label(crate::i18n::tr("程序/脚本:"));
+                                    ui.text_edit_singleline(&mut hook.program);
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(crate::i18n::tr("固定参数:"));
+                                    if ui.text_edit_singleline(raw_args).changed() {
+                                        hook.args = crate::hooks::split_args(raw_args);
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(crate::i18n::tr("工作目录:"));
+                                    ui.text_edit_singleline(&mut hook.working_dir);
+                                });
+                                ui.add(
+                                    egui::Slider::new(&mut hook.timeout_secs, 1..=300)
+                                        .text(crate::i18n::tr("超时强杀时间（秒）")),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut hook.hide_window,
+                                        crate::i18n::tr("隐藏控制台窗口"),
+                                    );
+                                    ui.checkbox(
+                                        &mut hook.skip_stale,
+                                        crate::i18n::tr("跳过超过 2 分钟的历史/补收消息"),
+                                    );
+                                });
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                    if let Some(index) = remove_hook {
+                        self.draft.hooks.rules.remove(index);
+                        if index < self.hook_args_input.len() {
+                            self.hook_args_input.remove(index);
+                        }
+                    }
                 });
 
                 ui.collapsing(crate::i18n::tr("开机自启"), |ui| {

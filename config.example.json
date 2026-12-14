@@ -42,6 +42,10 @@
     "archive_retention_days": 30,
     "max_archive_mb": 500
   },
+  "hooks": {
+    "enabled": false,
+    "rules": []
+  },
   "ui": {
     "theme": "dark",
     "history_limit": 500,

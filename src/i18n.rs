@@ -145,6 +145,7 @@ mod tests {
 
         set_language("en-US");
         assert_eq!(tr("设置"), "Settings");
+        assert_eq!(tr("本地命令触发（Hooks）"), "Local command hooks");
         assert_eq!(tr("额外订阅源（多服务器）"), "Additional sources (multi-server)");
         assert_eq!(
             tr("后台静默模式运行中（双击程序可打开界面）"),
