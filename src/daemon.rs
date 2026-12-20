@@ -643,12 +643,6 @@ async fn poll_loop(
                     && since.parse::<i64>().map(|old| newest_time > old).unwrap_or(false)
                 {
                     since = newest_time.to_string();
-                } else if let Some(ts) = state.cursor_timestamp(&source.cursor_key) {
-                    if let Some(cur) = state.cursor_since(&source.cursor_key) {
-                        since = cur;
-                    } else if ts > 0 {
-                        since = ts.to_string();
-                    }
                 }
                 state.record_success();
                 state.set_source_status(

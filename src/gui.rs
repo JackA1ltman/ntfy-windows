@@ -950,10 +950,6 @@ impl GuiApp {
                         egui::Slider::new(&mut self.draft.connection.retry_max_attempts, 0..=100)
                             .text(crate::i18n::tr("最大重试次数（0 = 无限）")),
                     );
-                    ui.checkbox(
-                        &mut self.draft.connection.catch_up,
-                        crate::i18n::tr("断线/启动时补收离线消息（?since=）"),
-                    );
                 });
 
                 ui.collapsing(crate::i18n::tr("认证"), |ui| {
@@ -1011,6 +1007,13 @@ impl GuiApp {
                         &mut self.draft.notification.enabled,
                         crate::i18n::tr("启用 Windows 通知"),
                     );
+                    ui.checkbox(
+                        &mut self.draft.connection.catch_up,
+                        crate::i18n::tr("接收离线期间未收到的历史消息"),
+                    );
+                    ui.weak(crate::i18n::tr(
+                        "开启后断线重连或重启时自动补收未读消息（?since=）；关闭后仅接收上线后的新消息。",
+                    ));
                     ui.add(
                         egui::Slider::new(&mut self.draft.notification.min_priority, 1..=5)
                             .text(crate::i18n::tr("最低显示优先级")),

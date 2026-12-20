@@ -477,7 +477,8 @@ impl SharedState {
         }
     }
 
-    /// Return the last known unix timestamp for `source_key` (used by poll mode).
+    /// Return the last known unix timestamp for `source_key`.
+    #[cfg(test)]
     pub fn cursor_timestamp(&self, source_key: &str) -> Option<i64> {
         let s = self.lock();
         s.cursors

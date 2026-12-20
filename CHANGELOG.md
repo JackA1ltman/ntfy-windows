@@ -63,6 +63,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Respect `connection.catch_up = false` in `poll` mode (preventing subsequent empty polls from
+  falling back to an older saved cursor) and move the offline historical-message toggle to
+  Settings → Notifications with clearer wording.
 - Disable OpenGL WGL `vsync` (`NativeOptions::vsync = false`) so Windows DWM handles
   windowed presentation without triggering whole-window flicker on mouse movement under AMD
   Radeon OpenGL drivers.
